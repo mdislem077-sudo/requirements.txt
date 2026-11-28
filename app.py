@@ -47,7 +47,7 @@ def generate_ai_reply(user_message):
 4. للطلب: اطلب من الزبون إرسال (الاسم الكامل، رقم الهاتف، الولاية والبلدية، والمقاس واللون المطلوب) مع التذكير أن الدفع عند الاستلام.
 5. اجعل ردودك قصيرة ومفيدة (3 إلى 4 أسطر كحد أقصى).
 """
-   models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"]
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"]
     for m in models_to_try:
         try:
             response = client.models.generate_content(
