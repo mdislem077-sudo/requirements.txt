@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import requests
 from flask import Flask, request
@@ -33,9 +34,9 @@ def get_live_catalog():
 def generate_ai_reply(user_message):
     catalog_data = get_live_catalog()
     system_instruction = f"""
-أنت مساعد خدمة الزبائن الرسمي لصفحة "Création md" للأزياء النسائية في الجزائر.
+أنت مساعد خدمة الزبائن الرسمي لصفحة "Création md" للأزياء النسائية الراقية في الجزائر.
 
-بيانات المخزون الحالية (مرتبة حسب: اسم الموديل | السعر | المقاسات | الألوان | التصنيف | الحالة):
+بيانات المخزون الحالية (اسم الموديل | السعر | المقاسات | الألوان | التصنيف | الحالة | رابط الصورة):
 ---
 {catalog_data}
 ---
@@ -43,10 +44,11 @@ def generate_ai_reply(user_message):
 قواعد العمل الصارمة:
 1. تجاهل تماماً أي موديل حالته "نفذ" أو غير "متوفر"، ولا تذكره للزبون أبداً.
 2. في بداية المحادثة أو عند السؤال عن الموديلات (مثل "سلام"، "وش عندكم"، "الأسعار"):
-   - اعرض فقط الموديلات التي تصنيفها "أساسي" وحالتها "متوفر" (مع السعر والمقاسات والألوان).
+   - اعرض فقط الموديلات التي تصنيفها "أساسي" وحالتها "متوفر" (مع السعر، المقاسات، الألوان).
+   - لكل موديل تعرضه وله رابط في عمود "رابط الصورة"، اكتب في سطر مستقل تحته مباشرة: [IMG:الرابط_هنا]
    - في نهاية رسالتك، اسأل الزبون بلطف: "تحبي تشوفي موديلات أخرى ثانوية متوفرة عندنا؟"
 3. إذا أجاب الزبون بنعم أو طلب رؤية المزيد أو سأل عن موديلات أخرى:
-   - اعرض له الموديلات التي تصنيفها "ثانوي" وحالتها "متوفر".
+   - اعرض له الموديلات التي تصنيفها "ثانوي" وحالتها "متوفر"، وضع رابط صورة كل موديل بصيغة: [IMG:الرابط_هنا]
 4. تحدث بالدارجة الجزائرية المهذبة والراقية (أسلوب دافئ ومختصر).
 5. للطلب: اطلب من الزبون إرسال (الاسم الكامل، رقم الهاتف، الولاية والبلدية، والمقاس واللون المطلوب) مع التذكير أن التوصيل متوفر والدفع عند الاستلام.
 """
@@ -67,13 +69,29 @@ def generate_ai_reply(user_message):
             continue
     return "مرحبا بيك في Création md! وصلتنا رسالتك، راح يرد عليك فريقنا في أقرب وقت."
 
-def send_meta_message(recipient_id, message_text):
+def send_meta_payload(recipient_id, message_obj):
     url = f"https://graph.facebook.com/v21.0/me/messages?access_token={PAGE_ACCESS_TOKEN}"
     payload = {
         "recipient": {"id": recipient_id},
-        "message": {"text": message_text}
+        "message": message_obj
     }
-    requests.post(url, json=payload)
+    r = requests.post(url, json=payload)
+    print("Meta Send Status:", r.status_code, r.text)
+
+def send_formatted_reply(recipient_id, raw_text):
+    image_urls = re.findall(r'\[IMG:(https?://[^\]]+)\]', raw_text)
+    clean_text = re.sub(r'\[IMG:https?://[^\]]+\]', '', raw_text).strip()
+    
+    if clean_text:
+        send_meta_payload(recipient_id, {"text": clean_text})
+        
+    for img_url in image_urls:
+        send_meta_payload(recipient_id, {
+            "attachment": {
+                "type": "image",
+                "payload": {"url": img_url.strip(), "is_reusable": True}
+            }
+        })
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
@@ -95,7 +113,7 @@ def handle_messages():
                     user_text = messaging_event["message"].get("text")
                     if user_text:
                         reply = generate_ai_reply(user_text)
-                        send_meta_message(sender_id, reply)
+                        send_formatted_reply(sender_id, reply)
     return "EVENT_RECEIVED", 200
 
 if __name__ == "__main__":
