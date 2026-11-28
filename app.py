@@ -24,7 +24,7 @@ SYSTEM_INSTRUCTION = """
 def generate_ai_reply(user_message):
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.8-flash",
             contents=user_message,
             config={
                 "system_instruction": SYSTEM_INSTRUCTION,
