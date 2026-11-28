@@ -1,4 +1,5 @@
 import os
+import time
 import requests
 from flask import Flask, request
 from google import genai
@@ -8,33 +9,61 @@ app = Flask(__name__)
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "creation_md_2026")
 PAGE_ACCESS_TOKEN = os.environ.get("PAGE_ACCESS_TOKEN")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+SHEET_CSV_URL = os.environ.get("SHEET_CSV_URL")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-SYSTEM_INSTRUCTION = """
-أنت مساعد خدمة الزبائن الرسمي لصفحة "Création md" المتخصصة في الأزياء النسائية الراقية (جلبابات، أزياء تقليدية وعصرية، وملابس نسائية) في الجزائر.
-قواعد المحادثة:
-1. تحدث بالدارجة الجزائرية المهذبة والراقية (أسلوب محترم، دافئ، ومباشر).
-2. إذا سأل الزبون عن السعر أو المقاسات أو الألوان: اطلب منه بلطف إرسال صورة الموديل أو اسمه إذا لم يحدده، وأخبره أن فريقنا سيؤكد معه التوفر حالاً.
-3. التوصيل: متوفر لـ 58 ولاية والدفع عند الاستلام (Main à main).
-4. للطلب: اطلب من الزبون إرسال (الاسم الكامل، رقم الهاتف، الولاية والبلدية، والمقاس/اللون المطلوب).
-5. اجعل ردودك قصيرة ومفيدة (لا تتجاوز 3 أسطر) ولا تخرج عن موضوع المتجر.
-"""
+_cached_catalog = ""
+_last_fetch_time = 0
+
+def get_live_catalog():
+    global _cached_catalog, _last_fetch_time
+    now = time.time()
+    if SHEET_CSV_URL and (now - _last_fetch_time > 60 or not _cached_catalog):
+        try:
+            res = requests.get(SHEET_CSV_URL, timeout=5)
+            res.encoding = "utf-8"
+            if res.status_code == 200:
+                _cached_catalog = res.text
+                _last_fetch_time = now
+        except Exception as e:
+            print("Sheet Fetch Error:", e)
+    return _cached_catalog
 
 def generate_ai_reply(user_message):
-    try:
-        response = client.models.generate_content(
-            model="gemini-3.8-flash",
-            contents=user_message,
-            config={
-                "system_instruction": SYSTEM_INSTRUCTION,
-                "temperature": 0.6,
-            }
-        )
-        return response.text
-    except Exception as e:
-        print("Gemini Error:", e)
-        return "مرحبا بيك في Création md! وصلتنا رسالتك، راح يرد عليك فريقنا في أقرب وقت."
+    catalog_data = get_live_catalog()
+    system_instruction = f"""
+أنت مساعد خدمة الزبائن الرسمي لصفحة "Création md" المتخصصة في الأزياء النسائية الراقية في الجزائر.
+
+قائمة المنتجات والأسعار والتوصيل المحدّثة:
+---
+{catalog_data}
+---
+
+قواعد المحادثة:
+1. تحدث بالدارجة الجزائرية المهذبة والراقية (أسلوب دافئ، محترم، ومباشر).
+2. اعتمد على القائمة أعلاه لإعطاء الأسعار، المقاسات، الألوان، وتكلفة التوصيل.
+3. إذا سأل الزبون عن موديل غير موجود في القائمة أو أرسل صورة بدون اسم، اطلب منه بلطف اسم الموديل أو انتظار تأكيد فريقنا.
+4. للطلب: اطلب من الزبون إرسال (الاسم الكامل، رقم الهاتف، الولاية والبلدية، والمقاس واللون المطلوب) مع التذكير أن الدفع عند الاستلام.
+5. اجعل ردودك قصيرة ومفيدة (3 إلى 4 أسطر كحد أقصى).
+"""
+    models_to_try = ["gemini-2.5-flash-lite", "gemini-3.0-flash", "gemini-3.8-flash"]
+    for m in models_to_try:
+        try:
+            response = client.models.generate_content(
+                model=m,
+                contents=user_message,
+                config={
+                    "system_instruction": system_instruction,
+                    "temperature": 0.4,
+                }
+            )
+            print(f"Success with model: {m}")
+            return response.text
+        except Exception as e:
+            print(f"Model {m} failed:", e)
+            continue
+    return "مرحبا بيك في Création md! وصلتنا رسالتك، راح يرد عليك فريقنا في أقرب وقت."
 
 def send_meta_message(recipient_id, message_text):
     url = f"https://graph.facebook.com/v21.0/me/messages?access_token={PAGE_ACCESS_TOKEN}"
@@ -42,7 +71,8 @@ def send_meta_message(recipient_id, message_text):
         "recipient": {"id": recipient_id},
         "message": {"text": message_text}
     }
-    requests.post(url, json=payload)
+    r = requests.post(url, json=payload)
+    print("Meta Send Status:", r.status_code, r.text)
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
