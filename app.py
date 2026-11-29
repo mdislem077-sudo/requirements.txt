@@ -16,6 +16,7 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 
 _cached_catalog = ""
 _last_fetch_time = 0
+_chat_histories = {}
 
 def get_live_catalog():
     global _cached_catalog, _last_fetch_time
@@ -31,10 +32,14 @@ def get_live_catalog():
             print("Sheet Fetch Error:", e)
     return _cached_catalog
 
-def generate_ai_reply(user_message):
+def generate_ai_reply(sender_id, user_message):
     catalog_data = get_live_catalog()
+    
+    history = _chat_histories.get(sender_id, [])
+    is_first_message = len(history) == 0
+
     system_instruction = f"""
-أنت مساعد خدمة الزبائن الرسمي لصفحة "Création md" للأزياء النسائية الراقية في الجزائر.
+أنت مساعد المبيعات الرسمي لصفحة "Création md" للأزياء النسائية الراقية في الجزائر.
 
 بيانات المخزون الحالية (اسم الموديل | السعر | المقاسات | الألوان | التصنيف | الحالة | رابط الصورة):
 ---
@@ -42,28 +47,45 @@ def generate_ai_reply(user_message):
 ---
 
 قواعد العمل الصارمة:
-1. تجاهل تماماً أي موديل حالته "نفذ" أو غير "متوفر"، ولا تذكره للزبون أبداً.
-2. في بداية المحادثة أو عند السؤال عن الموديلات (مثل "سلام"، "وش عندكم"، "الأسعار"):
-   - اعرض فقط الموديلات التي تصنيفها "اساسي" وحالتها "متوفر" (مع السعر، المقاسات، الألوان).
-   - لكل موديل تعرضه وله رابط في عمود "رابط الصورة"، اكتب في سطر مستقل تحته مباشرة: [IMG:الرابط_هنا]
-   - في نهاية رسالتك، اسأل الزبون بلطف: "تحبي تشوفي موديلات أخرى ثانوية متوفرة عندنا؟"
-3. إذا أجاب الزبون بنعم أو طلب رؤية المزيد أو سأل عن موديلات أخرى:
-   - اعرض له الموديلات التي تصنيفها "ثانوي" وحالتها "متوفر"، وضع رابط صورة كل موديل بصيغة: [IMG:الرابط_هنا]
-4. تحدث بالدارجة الجزائرية المهذبة والراقية (أسلوب دافئ ومختصر).
-5. للطلب: اطلب من الزبون إرسال (الاسم الكامل، رقم الهاتف، الولاية والبلدية، والمقاس واللون المطلوب) مع التذكير أن التوصيل متوفر والدفع عند الاستلام.
+1. تجاهل تماماً أي سطر حالته "نفذ" أو غير "متوفر"، ولا تذكره ولا ترسل صورته أبداً.
+2. في الرسالة الأولى للزبون (أو عندما يسأل عن الموديلات المتوفرة):
+   - اعرض **كل الموديلات والألوان** التي تصنيفها "اساسي" وحالتها "متوفر" بالكامل دون اختصار أو الاكتفاء بلون واحد.
+   - اكتب تفاصيل كل موديل (الاسم، السعر، المقاسات، وكل ألوانه المتوفرة).
+   - لكل لون متوفر من هذه الموديلات الأساسية، ضع رابط صورته في سطر مستقل تحته مباشرة بصيغة: [IMG:الرابط_هنا] حتى تصل الزبون صور جميع الألوان المتوفرة.
+   - في نهاية الرسالة، اسأله بلطف: "أي موديل ولون عجبك باش نثبتولك الطلبية؟ (وإذا تحبي تشوفي موديلات أخرى ثانوية عندنا قوليلي)".
+3. إذا طلب الزبون رؤية الموديلات الثانوية أو المزيد:
+   - اعرض له **جميع** الموديلات والألوان التي تصنيفها "ثانوي" وحالتها "متوفر" مع صور كل ألوانها بصيغة [IMG:الرابط_هنا].
+4. إغلاق الطلبية ومتابعة الزبون:
+   - رافق الزبون خطوة بخطوة حتى يختار الموديل واللون والمقاس.
+   - اطلب منه إرسال معلومات التوصيل: (الاسم الكامل، رقم الهاتف، الولاية والبلدية، والمقاس واللون).
+   - بعد أن يرسل الزبون معلوماته، لخّص له الطلبية (الموديل، اللون، المقاس، السعر الإجمالي، الاسم، الهاتف، العنوان) وأكد له أن الطلبية مسجلة وسيتم التواصل معه لتأكيد الإرسال، وأن الدفع عند الاستلام.
+5. تحدث بالدارجة الجزائرية المهذبة والراقية، بأسلوب ودود ومقنع للبيع.
 """
+
+    conversation_text = ""
+    for turn in history[-8:]:
+        conversation_text += f"الزبون: {turn['user']}\nالبوت: {turn['bot']}\n"
+    
+    if is_first_message:
+        prompt_to_send = f"[هذه أول رسالة من الزبون، طبّق القاعدة رقم 2 واعرض كل الموديلات الأساسية مع صور جميع الألوان المتوفرة]\nالزبون: {user_message}"
+    else:
+        prompt_to_send = f"سجل المحادثة السابقة:\n{conversation_text}\nرسالة الزبون الجديدة: {user_message}"
+
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"]
     for m in models_to_try:
         try:
             response = client.models.generate_content(
                 model=m,
-                contents=user_message,
+                contents=prompt_to_send,
                 config={
                     "system_instruction": system_instruction,
                     "temperature": 0.3,
                 }
             )
-            return response.text
+            reply_text = response.text
+            history.append({"user": user_message, "bot": reply_text})
+            _chat_histories[sender_id] = history[-10:]
+            return reply_text
         except Exception as e:
             print(f"Model {m} failed:", e)
             continue
@@ -77,6 +99,7 @@ def send_meta_payload(recipient_id, message_obj):
     }
     r = requests.post(url, json=payload)
     print("Meta Send Status:", r.status_code, r.text)
+    time.sleep(0.4)
 
 def send_formatted_reply(recipient_id, raw_text):
     image_urls = re.findall(r'\[IMG:(https?://[^\]]+)\]', raw_text)
@@ -112,7 +135,7 @@ def handle_messages():
                     sender_id = messaging_event["sender"]["id"]
                     user_text = messaging_event["message"].get("text")
                     if user_text:
-                        reply = generate_ai_reply(user_text)
+                        reply = generate_ai_reply(sender_id, user_text)
                         send_formatted_reply(sender_id, reply)
     return "EVENT_RECEIVED", 200
 
