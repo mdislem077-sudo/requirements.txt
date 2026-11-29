@@ -64,7 +64,7 @@ def post_to_apps_script(payload_data):
         return
     try:
         r = requests.post(ORDERS_WEBHOOK_URL, json=payload_data, timeout=10, allow_redirects=True)
-        print("Webhook Post Status:", r.status_code, r.text)
+        print("Webhook Post Status:", r.status_code, r.text[:200])
     except Exception as e:
         print("Webhook Post Error:", e)
 
@@ -122,13 +122,14 @@ def check_and_extract_order(sender_id, conversation_text, catalog_summary):
     if sender_id in _recorded_orders:
         return
     extract_prompt = (
-        "افحص سجل المحادثة التالي لمتجر Création md.\n"
-        "هل أعطى الزبون جميع معلومات الطلبية (الاسم، رقم الهاتف، الولاية أو العنوان، الموديل، اللون، المقاس)؟\n"
+        "استخرج معلومات الطلبية من المحادثة التالية لمتجر Création md.\n"
+        "الشرط الأساسي لتسجيل الطلبية هو وجود: الاسم، رقم الهاتف، والولاية أو العنوان.\n"
+        "باقي المعلومات (الموديل، اللون، المقاس، السعر) استنتجها من سياق المحادثة والمخزون، وإذا لم يحدد الزبون أحدها اكتب 'غير محدد'.\n"
         "المخزون:\n" + catalog_summary + "\n"
         "المحادثة:\n" + conversation_text + "\n"
-        "إذا توفرت جميع المعلومات أعد فقط JSON بهذا الشكل:\n"
+        "أعد كائن JSON فقط بهذا الشكل:\n"
         '{"ready": true, "type": "order", "name": "...", "phone": "...", "address": "...", "model": "...", "color": "...", "size": "...", "price": "..."}\n'
-        'وإذا كانت ناقصة أعد فقط: {"ready": false}'
+        'وإذا لم يعطِ الزبون رقم الهاتف أو الاسم أو الولاية بعد أعد: {"ready": false}'
     )
     try:
         res = client.models.generate_content(
@@ -136,8 +137,9 @@ def check_and_extract_order(sender_id, conversation_text, catalog_summary):
             contents=extract_prompt,
             config={"temperature": 0.0, "response_mime_type": "application/json"}
         )
+        print("Order Check Result:", res.text)
         data = json.loads(res.text)
-        if data.get("ready") is True:
+        if data.get("ready") is True and data.get("phone"):
             _recorded_orders.add(sender_id)
             post_to_apps_script(data)
     except Exception as e:
