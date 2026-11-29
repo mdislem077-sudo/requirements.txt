@@ -1,5 +1,6 @@
 import os
-import re
+import csv
+import io
 import time
 import requests
 from flask import Flask, request
@@ -14,62 +15,121 @@ SHEET_CSV_URL = os.environ.get("SHEET_CSV_URL")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-_cached_catalog = ""
+_cached_rows = []
 _last_fetch_time = 0
+_last_seen = {}
 _chat_histories = {}
 
-def get_live_catalog():
-    global _cached_catalog, _last_fetch_time
+# مدة انتهاء الجلسة بالثواني (86400 ثانية = 24 ساعة)
+SESSION_TIMEOUT = 86400
+
+def get_catalog_rows():
+    global _cached_rows, _last_fetch_time
     now = time.time()
-    if SHEET_CSV_URL and (now - _last_fetch_time > 60 or not _cached_catalog):
+    if SHEET_CSV_URL and (now - _last_fetch_time > 60 or not _cached_rows):
         try:
             res = requests.get(SHEET_CSV_URL, timeout=5)
             res.encoding = "utf-8"
             if res.status_code == 200:
-                _cached_catalog = res.text
+                reader = csv.DictReader(io.StringIO(res.text))
+                _cached_rows = list(reader)
                 _last_fetch_time = now
         except Exception as e:
             print("Sheet Fetch Error:", e)
-    return _cached_catalog
+    return _cached_rows
 
-def generate_ai_reply(sender_id, user_message):
-    catalog_data = get_live_catalog()
+def send_meta_payload(recipient_id, message_obj):
+    url = f"https://graph.facebook.com/v21.0/me/messages?access_token={PAGE_ACCESS_TOKEN}"
+    payload = {
+        "recipient": {"id": recipient_id},
+        "message": message_obj
+    }
+    r = requests.post(url, json=payload)
+    print("Meta Send Status:", r.status_code, r.text)
+    time.sleep(0.35)
+
+def send_initial_catalog_with_all_images(recipient_id):
+    rows = get_catalog_rows()
+    models = {}
+    all_images = []
+
+    for row in rows:
+        name = (row.get("اسم الموديل") or "").strip()
+        price = (row.get("السعر") or "").strip()
+        sizes = (row.get("المقاسات") or "").strip()
+        color = (row.get("الألوان") or "").strip()
+        category = (row.get("التصنيف") or "").strip()
+        status = (row.get("الحالة") or "").strip()
+        img_url = (row.get("رابط الصورة") or "").strip()
+
+        if status == "متوفر" and "اساسي" in category.replace("أ", "ا"):
+            if name not in models:
+                models[name] = {
+                    "price": price,
+                    "sizes": sizes,
+                    "colors": []
+                }
+            if color:
+                models[name]["colors"].append(color)
+            if img_url.startswith("http"):
+                all_images.append(img_url)
+
+    if not models:
+        send_meta_payload(recipient_id, {"text": "مرحبا بيك في Création md! كيفاش نقدر نعاونك اليوم؟"})
+        return
+
+    lines = ["مرحبا بيك في Création md! هادو هما الموديلات الأساسية المتوفرة عندنا حالياً:\n"]
+    for m_name, info in models.items():
+        colors_str = "، ".join(info["colors"])
+        lines.append(f"✨ *{m_name}*\n💰 السعر: {info['price']} دج\n📏 المقاسات: {info['sizes']}\n🎨 الألوان المتوفرة: {colors_str}\n")
+
+    lines.append("👇 راني بعثتلك صور كامل الألوان المتوفرة. قوليلي أي موديل ولون عجبك باش نثبتولك الطلبية (وإذا تحبي تشوفي موديلات أخرى ثانوية عندنا قوليلي)!")
     
+    welcome_text = "\n".join(lines)
+    send_meta_payload(recipient_id, {"text": welcome_text})
+
+    for img in all_images:
+        send_meta_payload(recipient_id, {
+            "attachment": {
+                "type": "image",
+                "payload": {"url": img, "is_reusable": True}
+            }
+        })
+
+    _chat_histories[recipient_id] = [
+        {"user": "سلام", "bot": welcome_text + "\n[تم إرسال جميع صور الموديلات الأساسية للزبون]"}
+    ]
+
+def generate_text_only_reply(sender_id, user_message):
+    rows = get_catalog_rows()
+    catalog_summary = ""
+    for row in rows:
+        if (row.get("الحالة") or "").strip() == "متوفر":
+            catalog_summary += f"- {row.get('اسم الموديل')} | السعر: {row.get('السعر')} | المقاسات: {row.get('المقاسات')} | اللون: {row.get('الألوان')} | التصنيف: {row.get('التصنيف')}\n"
+
     history = _chat_histories.get(sender_id, [])
-    is_first_message = len(history) == 0
-
-    system_instruction = f"""
-أنت مساعد المبيعات الرسمي لصفحة "Création md" للأزياء النسائية الراقية في الجزائر.
-
-بيانات المخزون الحالية (اسم الموديل | السعر | المقاسات | الألوان | التصنيف | الحالة | رابط الصورة):
----
-{catalog_data}
----
-
-قواعد العمل الصارمة:
-1. تجاهل تماماً أي سطر حالته "نفذ" أو غير "متوفر"، ولا تذكره ولا ترسل صورته أبداً.
-2. في الرسالة الأولى للزبون (أو عندما يسأل عن الموديلات المتوفرة):
-   - اعرض **كل الموديلات والألوان** التي تصنيفها "اساسي" وحالتها "متوفر" بالكامل دون اختصار أو الاكتفاء بلون واحد.
-   - اكتب تفاصيل كل موديل (الاسم، السعر، المقاسات، وكل ألوانه المتوفرة).
-   - لكل لون متوفر من هذه الموديلات الأساسية، ضع رابط صورته في سطر مستقل تحته مباشرة بصيغة: [IMG:الرابط_هنا] حتى تصل الزبون صور جميع الألوان المتوفرة.
-   - في نهاية الرسالة، اسأله بلطف: "أي موديل ولون عجبك باش نثبتولك الطلبية؟ (وإذا تحبي تشوفي موديلات أخرى ثانوية عندنا قوليلي)".
-3. إذا طلب الزبون رؤية الموديلات الثانوية أو المزيد:
-   - اعرض له **جميع** الموديلات والألوان التي تصنيفها "ثانوي" وحالتها "متوفر" مع صور كل ألوانها بصيغة [IMG:الرابط_هنا].
-4. إغلاق الطلبية ومتابعة الزبون:
-   - رافق الزبون خطوة بخطوة حتى يختار الموديل واللون والمقاس.
-   - اطلب منه إرسال معلومات التوصيل: (الاسم الكامل، رقم الهاتف، الولاية والبلدية، والمقاس واللون).
-   - بعد أن يرسل الزبون معلوماته، لخّص له الطلبية (الموديل، اللون، المقاس، السعر الإجمالي، الاسم، الهاتف، العنوان) وأكد له أن الطلبية مسجلة وسيتم التواصل معه لتأكيد الإرسال، وأن الدفع عند الاستلام.
-5. تحدث بالدارجة الجزائرية المهذبة والراقية، بأسلوب ودود ومقنع للبيع.
-"""
-
     conversation_text = ""
     for turn in history[-8:]:
         conversation_text += f"الزبون: {turn['user']}\nالبوت: {turn['bot']}\n"
-    
-    if is_first_message:
-        prompt_to_send = f"[هذه أول رسالة من الزبون، طبّق القاعدة رقم 2 واعرض كل الموديلات الأساسية مع صور جميع الألوان المتوفرة]\nالزبون: {user_message}"
-    else:
-        prompt_to_send = f"سجل المحادثة السابقة:\n{conversation_text}\nرسالة الزبون الجديدة: {user_message}"
+
+    system_instruction = f"""
+أنت مساعد المبيعات الرسمي لصفحة "Création md" للأزياء النسائية في الجزائر.
+مهمتك الآن هي التحدث بالدارجة الجزائرية المهذبة مع الزبون لإتمام طلبيته أو الإجابة عن أسئلته (بدون إرسال أي روابط أو صور).
+
+المخزون المتوفر حالياً:
+---
+{catalog_summary}
+---
+
+قواعد المحادثة:
+1. الزبون قد استلم بالفعل جميع صور الموديلات الأساسية في بداية المحادثة؛ لا ترسل أي روابط صور أو وسوم [IMG] أبداً.
+2. إذا طلب الزبون رؤية الموديلات الثانوية، اذكر له أسماء وأسعار ومقاسات وألوان الموديلات التي تصنيفها "ثانوي" فقط.
+3. لإتمام الطلبية: اطلب من الزبون بلطف إرسال (الاسم الكامل، رقم الهاتف، الولاية والبلدية، والمقاس واللون المطلوب).
+4. عندما يعطيك الزبون معلوماته، لخّص له الطلبية كاملة مع السعر وأكد له أن التوصيل متوفر والدفع عند الاستلام.
+5. اجعل ردودك قصيرة، دافئة، ومباشرة.
+"""
+
+    prompt_to_send = f"سجل المحادثة:\n{conversation_text}\nرسالة الزبون الجديدة: {user_message}"
 
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"]
     for m in models_to_try:
@@ -89,32 +149,7 @@ def generate_ai_reply(sender_id, user_message):
         except Exception as e:
             print(f"Model {m} failed:", e)
             continue
-    return "مرحبا بيك في Création md! وصلتنا رسالتك، راح يرد عليك فريقنا في أقرب وقت."
-
-def send_meta_payload(recipient_id, message_obj):
-    url = f"https://graph.facebook.com/v21.0/me/messages?access_token={PAGE_ACCESS_TOKEN}"
-    payload = {
-        "recipient": {"id": recipient_id},
-        "message": message_obj
-    }
-    r = requests.post(url, json=payload)
-    print("Meta Send Status:", r.status_code, r.text)
-    time.sleep(0.4)
-
-def send_formatted_reply(recipient_id, raw_text):
-    image_urls = re.findall(r'\[IMG:(https?://[^\]]+)\]', raw_text)
-    clean_text = re.sub(r'\[IMG:https?://[^\]]+\]', '', raw_text).strip()
-    
-    if clean_text:
-        send_meta_payload(recipient_id, {"text": clean_text})
-        
-    for img_url in image_urls:
-        send_meta_payload(recipient_id, {
-            "attachment": {
-                "type": "image",
-                "payload": {"url": img_url.strip(), "is_reusable": True}
-            }
-        })
+    return "مرحبا بيك! تقدر تبعثلنا الاسم ورقم الهاتف والولاية والمقاس باش نثبتولك الطلبية."
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
@@ -128,6 +163,7 @@ def verify_webhook():
 @app.route("/webhook", methods=["POST"])
 def handle_messages():
     data = request.get_json()
+    now = time.time()
     if data.get("object") in ["page", "instagram"]:
         for entry in data.get("entry", []):
             for messaging_event in entry.get("messaging", []):
@@ -135,8 +171,14 @@ def handle_messages():
                     sender_id = messaging_event["sender"]["id"]
                     user_text = messaging_event["message"].get("text")
                     if user_text:
-                        reply = generate_ai_reply(sender_id, user_text)
-                        send_formatted_reply(sender_id, reply)
+                        last_time = _last_seen.get(sender_id, 0)
+                        _last_seen[sender_id] = now
+
+                        if (now - last_time) > SESSION_TIMEOUT:
+                            send_initial_catalog_with_all_images(sender_id)
+                        else:
+                            reply = generate_text_only_reply(sender_id, user_text)
+                            send_meta_payload(sender_id, {"text": reply})
     return "EVENT_RECEIVED", 200
 
 if __name__ == "__main__":
