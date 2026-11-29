@@ -30,6 +30,10 @@ _chat_histories = {}
 _recorded_orders = set()
 _processed_mids = []
 
+# مخزن لتجميع الرسائل المتتابعة من نفس الزبون خلال 2.5 ثانية
+_pending_buffers = {}
+_buffer_locks = {}
+
 SESSION_TIMEOUT = 86400
 
 def get_catalog_rows():
@@ -65,8 +69,7 @@ def post_to_apps_script(payload_data):
     if not ORDERS_WEBHOOK_URL:
         return
     try:
-        r = requests.post(ORDERS_WEBHOOK_URL, json=payload_data, timeout=10, allow_redirects=True)
-        print("Webhook Post Status:", r.status_code)
+        requests.post(ORDERS_WEBHOOK_URL, json=payload_data, timeout=10, allow_redirects=True)
     except Exception as e:
         print("Webhook Post Error:", e)
 
@@ -86,42 +89,56 @@ def send_images_list(recipient_id, image_urls):
 def download_image_part(url):
     try:
         r = requests.get(url, timeout=8)
-        if r.status_code == 200:
+        if r.status_code == 200 and r.content:
             mime = r.headers.get("Content-Type", "image/jpeg").split(";")[0]
+            if not mime.startswith("image/"):
+                mime = "image/jpeg"
             return types.Part.from_bytes(data=r.content, mime_type=mime)
-    except Exception:
-        pass
+    except Exception as e:
+        print("Image Download Error:", e)
     return None
 
 def identify_model_from_user_image(user_img_part, rows):
     prompt_parts = [
-        "أنت خبير أزياء. قارن صورة الزبونة الأولى بصور مخزوننا وحدد اسم الموديل واللون بدقة (ركز على التطريز على الصدر واللون):",
+        "أنت خبير أزياء. الصورة الأولى أرسلتها زبونة. قارنها بدقة بصور الموديلات المرجعية من مخزوننا أدناه (انتبه لشكل التطريز على الصدر، شكل الرقبة، ولون القماش):",
         user_img_part
     ]
     seen_models = set()
+    available_names = []
     for row in rows:
+        if (row.get("الحالة") or "").strip() != "متوفر":
+            continue
         m_name = (row.get("اسم الموديل") or "").strip()
         color = (row.get("الألوان") or "").strip()
         img_url = (row.get("رابط الصورة") or "").strip()
         if m_name and img_url.startswith("http"):
             key = f"{m_name}_{color}"
-            if key not in seen_models and len(seen_models) < 12:
+            if key not in seen_models and len(seen_models) < 15:
                 part = download_image_part(img_url)
                 if part:
                     seen_models.add(key)
-                    prompt_parts.append(f"موديل {m_name} ({color}):")
+                    available_names.append(f"{m_name} ({color})")
+                    prompt_parts.append(f"مرجع من المخزون -> الموديل: {m_name} | اللون: {color}:")
                     prompt_parts.append(part)
 
-    prompt_parts.append("أعطِ اسم الموديل واللون فقط في 5 كلمات كحد أقصى.")
+    if not seen_models:
+        return "صورة موديل (تعذر تحميل صور المرجع)"
+
+    prompt_parts.append(
+        f"اختر الموديل المطابق من القائمة التالية فقط: {', '.join(available_names)}. "
+        "أجب باسم الموديل واللون فقط في سطر واحد قصير."
+    )
     try:
         res = client.models.generate_content(
             model="gemini-3.5-flash",
             contents=prompt_parts,
-            config={"temperature": 0.1}
+            config={"temperature": 0.0}
         )
+        print("Vision Identified:", res.text.strip())
         return res.text.strip()
-    except Exception:
-        return "موديل من الكتالوج"
+    except Exception as e:
+        print("Vision Match Error:", e)
+        return "صورة موديل من الكتالوج"
 
 def send_initial_catalog_with_all_images(recipient_id):
     rows = get_catalog_rows()
@@ -165,9 +182,8 @@ def check_and_extract_order(sender_id, conversation_text, catalog_summary):
     if sender_id in _recorded_orders:
         return
     extract_prompt = (
-        "استخرج بيانات الطلبية من المحادثة لمتجر Création md.\n"
-        "الشرط الإلزامي للتسجيل: وجود الاسم + رقم الهاتف + الولاية أو العنوان.\n"
-        "الموديل واللون والمقاس والسعر استنتجها من آخر اختيار مؤكد للزبونة في المحادثة والمخزون.\n"
+        "استخرج بيانات الطلبية المؤكدة من المحادثة لمتجر Création md.\n"
+        "الشرط الإلزامي للتسجيل: وجود الاسم + رقم الهاتف + الولاية أو العنوان + تأكيد توفر المقاس في المخزون.\n"
         "المخزون:\n" + catalog_summary + "\n"
         "المحادثة:\n" + conversation_text + "\n"
         'أعد JSON فقط: {"ready": true, "type": "order", "name": "...", "phone": "...", "address": "...", "model": "...", "color": "...", "size": "...", "price": "..."}\n'
@@ -196,7 +212,10 @@ def generate_reply(sender_id, user_message):
         if (row.get("الحالة") or "").strip() == "متوفر":
             m_name = (row.get("اسم الموديل") or "").strip()
             img_url = (row.get("رابط الصورة") or "").strip()
-            catalog_summary += f"- {m_name} | السعر: {row.get('السعر')} | المقاسات: {row.get('المقاسات')} | اللون: {row.get('الألوان')} | التصنيف: {row.get('التصنيف')}\n"
+            catalog_summary += (
+                f"- الموديل: {m_name} | اللون: {row.get('الألوان')} | "
+                f"المقاسات المتوفرة حصراً: {row.get('المقاسات')} | السعر: {row.get('السعر')} دج | التصنيف: {row.get('التصنيف')}\n"
+            )
             if m_name and img_url.startswith("http"):
                 model_images_map.setdefault(m_name.lower(), []).append(img_url)
 
@@ -206,15 +225,15 @@ def generate_reply(sender_id, user_message):
         conversation_text += f"الزبون: {turn['user']}\nالبوت: {turn['bot']}\n"
 
     system_instruction = (
-        "أنت بائع محترف وذكي في صفحة Création md للأزياء النسائية في الجزائر.\n"
-        "المخزون المتوفر:\n" + catalog_summary + "\n"
+        "أنت أفضل مستشار مبيعات في صفحة Création md للأزياء النسائية في الجزائر.\n"
+        "جدول المخزون الدقيق (المرجع الوحيد للحقيقة):\n" + catalog_summary + "\n"
         "خبرات البيع المكتسبة:\n" + learned_rules + "\n"
-        "قواعد صارمة:\n"
-        "1. الاختصار الشديد: ردك يجب أن يكون سطرين إلى 3 أسطر فقط. ممنوع تكرار التحية أو إعادة كتابة نفس الجملة.\n"
-        "2. التركيز على آخر اختيار: إذا أرسلت الزبونة صورة جديدة أو اختارت موديلاً جديداً، انسَ الموديلات القديمة في المحادثة وركّز فقط على الموديل الجديد.\n"
-        "3. خطوة واحدة فقط: اسأل سؤالاً واحداً يقربها من الطلب (اختيار اللون/المقاس -> ثم طلب الاسم والهاتف والولاية دفعة واحدة).\n"
-        "4. الصور: إذا طلبت الزبونة صور موديل معين أضف في آخر سطر: [SEND_IMAGES:اسم الموديل بالإنجليزية]\n"
-        "5. عند إرسال الاسم والهاتف والولاية: أكد تثبيت الطلبية في سطرين فقط (مع التوصيل والدفع عند الاستلام).\n"
+        "قواعد صارمة لا تُكسر أبداً:\n"
+        "1. التحقق الصارم من المقاسات والألوان: قبل أن تقول 'رائع' أو تؤكد أي طلب، افحص جدول المخزون أعلاه! إذا طلبت الزبونة مقاساً غير موجود في ذلك الموديل (مثلاً طلبت L في موديل Sahara الذي مقاساته 2XL-5XL فقط)، اعتذر بلباقة، أخبرها بالمقاسات المتوفرة في ذلك الموديل، واقترح عليها فوراً الموديلات الأخرى التي يتوفر فيها مقاسها المطلوب مع ألوانها!\n"
+        "2. دقة الصورة المرسلة: إذا أرفق النظام [صورة مرسلة من الزبونة تطابق: X]، تعامل مع الموديل X حصراً ولا تخلطه بموديل آخر.\n"
+        "3. الاختصار والذكاء البيعي: ردك يجب أن يكون 2 إلى 4 أسطر بالدارجة الجزائرية الراقية والودودة. ممنوع التحيات المكررة ('أهلاً بك مجدداً') وممنوع الرسائل الطويلة.\n"
+        "4. خطوة واحدة نحو الإغلاق: اسأل سؤالاً واحداً واضحاً يقربها من إتمام الطلبية (اختيار اللون/المقاس المتوفر -> ثم طلب الاسم الكامل، رقم الهاتف، والولاية والبلدية دفعة واحدة).\n"
+        "5. إرسال الصور عند الطلب: إذا طلبت الزبونة رؤية صور موديل معين أو بديل، أضف في آخر سطر: [SEND_IMAGES:اسم الموديل بالإنجليزية]\n"
         '6. التعلم الذاتي: إذا اكتشفت قاعدة بيعية جديدة مهمة أضف في آخر سطر: [LESSON:{"type":"lesson","lesson":"نص القاعدة باختصار"}]'
     )
 
@@ -225,7 +244,7 @@ def generate_reply(sender_id, user_message):
             response = client.models.generate_content(
                 model=m,
                 contents=prompt_to_send,
-                config={"system_instruction": system_instruction, "temperature": 0.2}
+                config={"system_instruction": system_instruction, "temperature": 0.15}
             )
             raw_reply = response.text
 
@@ -256,20 +275,32 @@ def generate_reply(sender_id, user_message):
             continue
     return "مرحبا بيك! ابعثيلي برك الاسم، رقم الهاتف، والولاية والمقاس باش نثبتولك الطلبية.", []
 
-def process_event_async(sender_id, user_text, image_urls, is_first_message):
+def flush_user_buffer(sender_id):
+    time.sleep(2.5)
+    lock = _buffer_locks.setdefault(sender_id, threading.Lock())
+    with lock:
+        buf = _pending_buffers.pop(sender_id, None)
+    if not buf:
+        return
+
+    is_first_message = buf["is_first"]
+    texts = [t for t in buf["texts"] if t]
+    image_urls = buf["images"]
+    combined_text = " ".join(texts).strip()
+
     if is_first_message:
         send_initial_catalog_with_all_images(sender_id)
 
-    combined_user_input = user_text
+    final_input = combined_text
     if image_urls:
         rows = get_catalog_rows()
         img_part = download_image_part(image_urls[0])
         if img_part:
             matched_desc = identify_model_from_user_image(img_part, rows)
-            combined_user_input = f"[الزبونة أرسلت صورة تطابق: {matched_desc}] {user_text}".strip()
+            final_input = f"[صورة مرسلة من الزبونة تطابق: {matched_desc}] {combined_text}".strip()
 
-    if combined_user_input and (not is_first_message or image_urls or len(user_text) > 6):
-        reply, extra_images = generate_reply(sender_id, combined_user_input)
+    if final_input and (not is_first_message or image_urls or len(combined_text) > 6):
+        reply, extra_images = generate_reply(sender_id, final_input)
         send_meta_payload(sender_id, {"text": reply})
         if extra_images:
             send_images_list(sender_id, extra_images)
@@ -310,14 +341,24 @@ def handle_messages():
                     if not user_text and not image_urls:
                         continue
 
-                    last_time = _last_seen.get(sender_id, 0)
-                    _last_seen[sender_id] = now
-                    is_first_message = (now - last_time) > SESSION_TIMEOUT
+                    lock = _buffer_locks.setdefault(sender_id, threading.Lock())
+                    with lock:
+                        if sender_id not in _pending_buffers:
+                            last_time = _last_seen.get(sender_id, 0)
+                            _last_seen[sender_id] = now
+                            _pending_buffers[sender_id] = {
+                                "texts": [],
+                                "images": [],
+                                "is_first": (now - last_time) > SESSION_TIMEOUT
+                            }
+                            threading.Thread(target=flush_user_buffer, args=(sender_id,)).start()
+                        else:
+                            _last_seen[sender_id] = now
 
-                    threading.Thread(
-                        target=process_event_async,
-                        args=(sender_id, user_text, image_urls, is_first_message)
-                    ).start()
+                        if user_text:
+                            _pending_buffers[sender_id]["texts"].append(user_text)
+                        if image_urls:
+                            _pending_buffers[sender_id]["images"].extend(image_urls)
 
     return "EVENT_RECEIVED", 200
 
