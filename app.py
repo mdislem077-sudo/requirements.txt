@@ -94,7 +94,7 @@ def download_image_part(url):
 
 def identify_model_from_user_image(user_img_part, rows):
     prompt_parts = [
-        "أنت خبير أزياء. أرسلت الزبونة هذه الصورة الأولى. قارنها بصور الموديلات الموجودة في مخزوننا أدناه وحدد أي موديل ولون يقصد الزبون بدقة (ركز على النقوش على الصدر واللون والتصميم):",
+        "أنت خبير أزياء. قارن صورة الزبونة الأولى بصور مخزوننا وحدد اسم الموديل واللون بدقة (ركز على التطريز على الصدر واللون):",
         user_img_part
     ]
     seen_models = set()
@@ -108,10 +108,10 @@ def identify_model_from_user_image(user_img_part, rows):
                 part = download_image_part(img_url)
                 if part:
                     seen_models.add(key)
-                    prompt_parts.append(f"مرجع المخزون: موديل {m_name} - لون {color}:")
+                    prompt_parts.append(f"موديل {m_name} ({color}):")
                     prompt_parts.append(part)
 
-    prompt_parts.append("أجب بجملة قصيرة جداً: ما هو اسم الموديل واللون الأقرب لصورة الزبونة؟")
+    prompt_parts.append("أعطِ اسم الموديل واللون فقط في 5 كلمات كحد أقصى.")
     try:
         res = client.models.generate_content(
             model="gemini-3.5-flash",
@@ -121,7 +121,7 @@ def identify_model_from_user_image(user_img_part, rows):
         return res.text.strip()
     except Exception as e:
         print("Vision Match Error:", e)
-        return "صورة موديل من الكتالوج"
+        return "موديل من الكتالوج"
 
 def send_initial_catalog_with_all_images(recipient_id):
     rows = get_catalog_rows()
@@ -148,12 +148,12 @@ def send_initial_catalog_with_all_images(recipient_id):
     if not models:
         return
 
-    lines = ["مرحبا بيك في Création md! هادو هما الموديلات الأساسية المتوفرة عندنا حالياً:\n"]
+    lines = ["مرحبا بيك في Création md ✨ هادو موديلاتنا الأساسية المتوفرة:\n"]
     for m_name, info in models.items():
         colors_str = "، ".join(info["colors"])
-        lines.append(f"✨ *{m_name}*\n💰 السعر: {info['price']} دج\n📏 المقاسات: {info['sizes']}\n🎨 الألوان المتوفرة: {colors_str}\n")
+        lines.append(f"👗 *{m_name}* — {info['price']} دج\n📏 المقاسات: {info['sizes']} | 🎨 الألوان: {colors_str}\n")
 
-    lines.append("👇 راني بعثتلك صور كامل الألوان المتوفرة.")
+    lines.append("👇 شوفي الصور وقوليلي أي موديل عجبك؟")
     welcome_text = "\n".join(lines)
     send_meta_payload(recipient_id, {"text": welcome_text})
     send_images_list(recipient_id, all_images)
@@ -165,14 +165,13 @@ def check_and_extract_order(sender_id, conversation_text, catalog_summary):
     if sender_id in _recorded_orders:
         return
     extract_prompt = (
-        "استخرج معلومات الطلبية من المحادثة التالية لمتجر Création md.\n"
-        "الشرط الأساسي لتسجيل الطلبية هو وجود: الاسم، رقم الهاتف، والولاية أو العنوان.\n"
-        "باقي المعلومات (الموديل، اللون، المقاس، السعر) استنتجها من سياق المحادثة والمخزون، وإذا لم يحدد الزبون أحدها اكتب 'غير محدد'.\n"
+        "استخرج بيانات الطلبية من المحادثة لمتجر Création md.\n"
+        "الشرط الإلزامي للتسجيل: وجود الاسم + رقم الهاتف + الولاية أو العنوان.\n"
+        "الموديل واللون والمقاس والسعر استنتجها من سياق المحادثة والمخزون (وإذا نُسي أحدها اكتب 'غير محدد').\n"
         "المخزون:\n" + catalog_summary + "\n"
         "المحادثة:\n" + conversation_text + "\n"
-        "أعد كائن JSON فقط بهذا الشكل:\n"
-        '{"ready": true, "type": "order", "name": "...", "phone": "...", "address": "...", "model": "...", "color": "...", "size": "...", "price": "..."}\n'
-        'وإذا لم يعطِ الزبون رقم الهاتف أو الاسم أو الولاية بعد أعد: {"ready": false}'
+        'أعد JSON فقط: {"ready": true, "type": "order", "name": "...", "phone": "...", "address": "...", "model": "...", "color": "...", "size": "...", "price": "..."}\n'
+        'أو إذا نقص الهاتف/الاسم/الولاية: {"ready": false}'
     )
     try:
         res = client.models.generate_content(
@@ -203,21 +202,21 @@ def generate_reply(sender_id, user_message):
 
     history = _chat_histories.get(sender_id, [])
     conversation_text = ""
-    for turn in history[-8:]:
+    for turn in history[-10:]:
         conversation_text += f"الزبون: {turn['user']}\nالبوت: {turn['bot']}\n"
 
     system_instruction = (
-        "أنت مستشار مبيعات محترف لصفحة Création md للأزياء النسائية في الجزائر.\n"
-        "تحدث بالدارجة الجزائرية المهذبة والمقنعة (لا تكتب روابط صور في النص أبداً).\n"
+        "أنت بائع محترف وذكي في صفحة Création md للأزياء النسائية في الجزائر.\n"
         "المخزون المتوفر:\n" + catalog_summary + "\n"
-        "قواعد البيع المكتسبة:\n" + learned_rules + "\n"
-        "قواعد مهمة:\n"
-        "1. لا تقل أبداً 'مانقدرش نشوف الصورة'؛ النظام يرفق لك وصف الصورة تلقائياً عندما يرسل الزبون صورة.\n"
-        "2. لا ترسل صور تلقائياً إلا إذا طلب الزبون صراحة رؤية صور موديل معين؛ عندها أضف في آخر سطر الوسم: [SEND_IMAGES:اسم الموديل بالإنجليزية كما في المخزون]\n"
-        "3. إذا طلب الزبون الموديلات الثانوية اذكر له أسماء وأسعار ومقاسات وألوان الموديلات التي تصنيفها ثانوي.\n"
-        "4. لإتمام الطلبية اطلب (الاسم الكامل، رقم الهاتف، الولاية والبلدية، الموديل، اللون، المقاس).\n"
-        "5. عند اكتمال المعلومات أكد له تثبيت الطلبية مع الدفع عند الاستلام.\n"
-        '6. إذا لاحظت قاعدة بيعية جديدة مهمة أضف في آخر سطر: [LESSON:{"type":"lesson","lesson":"نص القاعدة"}]'
+        "خبرات البيع المكتسبة:\n" + learned_rules + "\n"
+        "قواعد الأسلوب الصارمة (التزم بها حرفياً):\n"
+        "1. الاختصار الشديد: اجعل ردك قصيراً جداً (سطرين إلى 4 أسطر كحد أقصى). ممنوع الرسائل الطويلة أو المقدمات المكررة مثل 'أهلاً بك أختي الكريمة'.\n"
+        "2. لا تكرر المعلومات: إذا ذكرت السعر أو الألوان في رسالة سابقة، لا تعد سردها مرة أخرى.\n"
+        "3. خطوة واحدة في كل رسالة: لا تسأل 4 أسئلة معاً فتتعب الزبونة. اسأل سؤالاً واحداً فقط يقربها من الشراء (مثلاً: حدد الموديل واللون -> ثم اسأل عن المقاس -> ثم اطلب الاسم والهاتف والولاية دفعة واحدة).\n"
+        "4. الصور: إذا أرسلت الزبونة صورة، النظام يخبرك بمطابقتها؛ أجبها مباشرة على سؤالها حول ذلك الموديل. وإذا طلبت رؤية صور موديل معين أضف في آخر سطر: [SEND_IMAGES:اسم الموديل بالإنجليزية]\n"
+        "5. الإقناع: طمئنها بأن القماش رفيع، الدفع عند الاستلام بعد المعاينة، والتوصيل لباب الدار.\n"
+        "6. عند إرسال الاسم والهاتف والولاية: أكد لها تثبيت الطلبية بكلمات دافئة ومختصرة.\n"
+        '7. التعلم الذاتي: إذا اكتشفت قاعدة بيعية جديدة مهمة أضف في آخر سطر: [LESSON:{"type":"lesson","lesson":"نص القاعدة باختصار"}]'
     )
 
     prompt_to_send = f"سجل المحادثة:\n{conversation_text}\nرسالة الزبون الجديدة: {user_message}"
@@ -227,7 +226,7 @@ def generate_reply(sender_id, user_message):
             response = client.models.generate_content(
                 model=m,
                 contents=prompt_to_send,
-                config={"system_instruction": system_instruction, "temperature": 0.3}
+                config={"system_instruction": system_instruction, "temperature": 0.25}
             )
             raw_reply = response.text
 
@@ -248,7 +247,7 @@ def generate_reply(sender_id, user_message):
 
             clean_reply = re.sub(r'\[(LESSON|SEND_IMAGES):.*?\]', '', raw_reply, flags=re.DOTALL).strip()
             history.append({"user": user_message, "bot": clean_reply})
-            _chat_histories[sender_id] = history[-10:]
+            _chat_histories[sender_id] = history[-12:]
 
             full_convo = conversation_text + f"الزبون: {user_message}\nالبوت: {clean_reply}\n"
             check_and_extract_order(sender_id, full_convo, catalog_summary)
@@ -256,7 +255,7 @@ def generate_reply(sender_id, user_message):
         except Exception as e:
             print(f"Model {m} failed:", e)
             continue
-    return "مرحبا بيك! تقدر تبعثلنا الاسم ورقم الهاتف والولاية والمقاس باش نثبتولك الطلبية.", []
+    return "مرحبا بيك! ابعثيلي برك الاسم، رقم الهاتف، والولاية والمقاس باش نثبتولك الطلبية.", []
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
@@ -288,8 +287,9 @@ def handle_messages():
 
                     last_time = _last_seen.get(sender_id, 0)
                     _last_seen[sender_id] = now
+                    is_first_message = (now - last_time) > SESSION_TIMEOUT
 
-                    if (now - last_time) > SESSION_TIMEOUT:
+                    if is_first_message:
                         send_initial_catalog_with_all_images(sender_id)
 
                     combined_user_input = user_text
@@ -300,7 +300,7 @@ def handle_messages():
                             matched_desc = identify_model_from_user_image(img_part, rows)
                             combined_user_input = f"[الزبونة أرسلت صورة تطابق: {matched_desc}] {user_text}".strip()
 
-                    if combined_user_input and (image_urls or len(user_text) > 5 or (now - last_time) <= SESSION_TIMEOUT):
+                    if combined_user_input and (not is_first_message or image_urls or len(user_text) > 6):
                         reply, extra_images = generate_reply(sender_id, combined_user_input)
                         send_meta_payload(sender_id, {"text": reply})
                         if extra_images:
