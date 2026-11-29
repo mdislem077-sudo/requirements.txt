@@ -7,6 +7,7 @@ import time
 import requests
 from flask import Flask, request
 from google import genai
+from google.genai import types
 
 app = Flask(__name__)
 
@@ -60,11 +61,10 @@ def get_learned_rules():
 
 def post_to_apps_script(payload_data):
     if not ORDERS_WEBHOOK_URL:
-        print("ERROR: ORDERS_WEBHOOK_URL missing")
         return
     try:
         r = requests.post(ORDERS_WEBHOOK_URL, json=payload_data, timeout=10, allow_redirects=True)
-        print("Webhook Post Status:", r.status_code, r.text[:200])
+        print("Webhook Post Status:", r.status_code, r.text[:150])
     except Exception as e:
         print("Webhook Post Error:", e)
 
@@ -74,6 +74,54 @@ def send_meta_payload(recipient_id, message_obj):
     r = requests.post(url, json=payload)
     print("Meta Send Status:", r.status_code)
     time.sleep(0.35)
+
+def send_images_list(recipient_id, image_urls):
+    for img in image_urls:
+        if img.startswith("http"):
+            send_meta_payload(recipient_id, {
+                "attachment": {"type": "image", "payload": {"url": img, "is_reusable": True}}
+            })
+
+def download_image_part(url):
+    try:
+        r = requests.get(url, timeout=8)
+        if r.status_code == 200:
+            mime = r.headers.get("Content-Type", "image/jpeg").split(";")[0]
+            return types.Part.from_bytes(data=r.content, mime_type=mime)
+    except Exception as e:
+        print("Image Download Error:", e)
+    return None
+
+def identify_model_from_user_image(user_img_part, rows):
+    prompt_parts = [
+        "أنت خبير أزياء. أرسلت الزبونة هذه الصورة الأولى. قارنها بصور الموديلات الموجودة في مخزوننا أدناه وحدد أي موديل ولون يقصد الزبون بدقة (ركز على النقوش على الصدر واللون والتصميم):",
+        user_img_part
+    ]
+    seen_models = set()
+    for row in rows:
+        m_name = (row.get("اسم الموديل") or "").strip()
+        color = (row.get("الألوان") or "").strip()
+        img_url = (row.get("رابط الصورة") or "").strip()
+        if m_name and img_url.startswith("http"):
+            key = f"{m_name}_{color}"
+            if key not in seen_models and len(seen_models) < 12:
+                part = download_image_part(img_url)
+                if part:
+                    seen_models.add(key)
+                    prompt_parts.append(f"مرجع المخزون: موديل {m_name} - لون {color}:")
+                    prompt_parts.append(part)
+
+    prompt_parts.append("أجب بجملة قصيرة جداً: ما هو اسم الموديل واللون الأقرب لصورة الزبونة؟")
+    try:
+        res = client.models.generate_content(
+            model="gemini-3.5-flash",
+            contents=prompt_parts,
+            config={"temperature": 0.1}
+        )
+        return res.text.strip()
+    except Exception as e:
+        print("Vision Match Error:", e)
+        return "صورة موديل من الكتالوج"
 
 def send_initial_catalog_with_all_images(recipient_id):
     rows = get_catalog_rows()
@@ -98,7 +146,6 @@ def send_initial_catalog_with_all_images(recipient_id):
                 all_images.append(img_url)
 
     if not models:
-        send_meta_payload(recipient_id, {"text": "مرحبا بيك في Création md! كيفاش نقدر نعاونك اليوم؟"})
         return
 
     lines = ["مرحبا بيك في Création md! هادو هما الموديلات الأساسية المتوفرة عندنا حالياً:\n"]
@@ -106,16 +153,12 @@ def send_initial_catalog_with_all_images(recipient_id):
         colors_str = "، ".join(info["colors"])
         lines.append(f"✨ *{m_name}*\n💰 السعر: {info['price']} دج\n📏 المقاسات: {info['sizes']}\n🎨 الألوان المتوفرة: {colors_str}\n")
 
-    lines.append("👇 راني بعثتلك صور كامل الألوان المتوفرة. قوليلي أي موديل ولون عجبك باش نثبتولك الطلبية (وإذا تحبي تشوفي موديلات أخرى ثانوية عندنا قوليلي)!")
+    lines.append("👇 راني بعثتلك صور كامل الألوان المتوفرة.")
     welcome_text = "\n".join(lines)
     send_meta_payload(recipient_id, {"text": welcome_text})
+    send_images_list(recipient_id, all_images)
 
-    for img in all_images:
-        send_meta_payload(recipient_id, {
-            "attachment": {"type": "image", "payload": {"url": img, "is_reusable": True}}
-        })
-
-    _chat_histories[recipient_id] = [{"user": "سلام", "bot": welcome_text}]
+    _chat_histories[recipient_id] = [{"user": "بداية المحادثة", "bot": welcome_text}]
     _recorded_orders.discard(recipient_id)
 
 def check_and_extract_order(sender_id, conversation_text, catalog_summary):
@@ -137,7 +180,6 @@ def check_and_extract_order(sender_id, conversation_text, catalog_summary):
             contents=extract_prompt,
             config={"temperature": 0.0, "response_mime_type": "application/json"}
         )
-        print("Order Check Result:", res.text)
         data = json.loads(res.text)
         if data.get("ready") is True and data.get("phone"):
             _recorded_orders.add(sender_id)
@@ -145,13 +187,19 @@ def check_and_extract_order(sender_id, conversation_text, catalog_summary):
     except Exception as e:
         print("Order Extraction Error:", e)
 
-def generate_text_only_reply(sender_id, user_message):
+def generate_reply(sender_id, user_message):
     rows = get_catalog_rows()
     learned_rules = get_learned_rules()
     catalog_summary = ""
+    model_images_map = {}
+
     for row in rows:
         if (row.get("الحالة") or "").strip() == "متوفر":
-            catalog_summary += f"- {row.get('اسم الموديل')} | السعر: {row.get('السعر')} | المقاسات: {row.get('المقاسات')} | اللون: {row.get('الألوان')} | التصنيف: {row.get('التصنيف')}\n"
+            m_name = (row.get("اسم الموديل") or "").strip()
+            img_url = (row.get("رابط الصورة") or "").strip()
+            catalog_summary += f"- {m_name} | السعر: {row.get('السعر')} | المقاسات: {row.get('المقاسات')} | اللون: {row.get('الألوان')} | التصنيف: {row.get('التصنيف')}\n"
+            if m_name and img_url.startswith("http"):
+                model_images_map.setdefault(m_name.lower(), []).append(img_url)
 
     history = _chat_histories.get(sender_id, [])
     conversation_text = ""
@@ -160,20 +208,21 @@ def generate_text_only_reply(sender_id, user_message):
 
     system_instruction = (
         "أنت مستشار مبيعات محترف لصفحة Création md للأزياء النسائية في الجزائر.\n"
-        "تحدث بالدارجة الجزائرية المهذبة والمقنعة (بدون إرسال أي روابط أو صور).\n"
+        "تحدث بالدارجة الجزائرية المهذبة والمقنعة (لا تكتب روابط صور في النص أبداً).\n"
         "المخزون المتوفر:\n" + catalog_summary + "\n"
         "قواعد البيع المكتسبة:\n" + learned_rules + "\n"
-        "القواعد:\n"
-        "1. الزبون استلم صور الموديلات الأساسية؛ لا ترسل أي روابط صور.\n"
-        "2. إذا طلب الزبون الموديلات الثانوية اذكر له أسماء وأسعار ومقاسات وألوان الموديلات التي تصنيفها ثانوي فقط.\n"
-        "3. لإتمام الطلبية اطلب (الاسم الكامل، رقم الهاتف، الولاية والبلدية، الموديل، اللون، المقاس).\n"
-        "4. عند اكتمال المعلومات أكد له تثبيت الطلبية مع الدفع عند الاستلام.\n"
-        '5. إذا لاحظت قاعدة بيعية جديدة مهمة أضف في آخر سطر: [LESSON:{"type":"lesson","lesson":"نص القاعدة"}]'
+        "قواعد مهمة:\n"
+        "1. لا تقل أبداً 'مانقدرش نشوف الصورة'؛ النظام يرفق لك وصف الصورة تلقائياً عندما يرسل الزبون صورة.\n"
+        "2. لا ترسل صور تلقائياً إلا إذا طلب الزبون صراحة رؤية صور موديل معين؛ عندها أضف في آخر سطر الوسم: [SEND_IMAGES:اسم الموديل بالإنجليزية كما في المخزون]\n"
+        "3. إذا طلب الزبون الموديلات الثانوية اذكر له أسماء وأسعار ومقاسات وألوان الموديلات التي تصنيفها ثانوي.\n"
+        "4. لإتمام الطلبية اطلب (الاسم الكامل، رقم الهاتف، الولاية والبلدية، الموديل، اللون، المقاس).\n"
+        "5. عند اكتمال المعلومات أكد له تثبيت الطلبية مع الدفع عند الاستلام.\n"
+        '6. إذا لاحظت قاعدة بيعية جديدة مهمة أضف في آخر سطر: [LESSON:{"type":"lesson","lesson":"نص القاعدة"}]'
     )
 
     prompt_to_send = f"سجل المحادثة:\n{conversation_text}\nرسالة الزبون الجديدة: {user_message}"
 
-    for m in ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3.8-flash"]:
+    for m in ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"]:
         try:
             response = client.models.generate_content(
                 model=m,
@@ -189,17 +238,25 @@ def generate_text_only_reply(sender_id, user_message):
                 except Exception as e:
                     print("Lesson JSON Error:", e)
 
-            clean_reply = re.sub(r'\[LESSON:\{.*?\}\]', '', raw_reply, flags=re.DOTALL).strip()
+            images_to_send = []
+            img_match = re.search(r'\[SEND_IMAGES:(.*?)\]', raw_reply)
+            if img_match:
+                req_model = img_match.group(1).strip().lower()
+                for k, urls in model_images_map.items():
+                    if req_model in k or k in req_model:
+                        images_to_send.extend(urls)
+
+            clean_reply = re.sub(r'\[(LESSON|SEND_IMAGES):.*?\]', '', raw_reply, flags=re.DOTALL).strip()
             history.append({"user": user_message, "bot": clean_reply})
             _chat_histories[sender_id] = history[-10:]
 
             full_convo = conversation_text + f"الزبون: {user_message}\nالبوت: {clean_reply}\n"
             check_and_extract_order(sender_id, full_convo, catalog_summary)
-            return clean_reply
+            return clean_reply, images_to_send
         except Exception as e:
             print(f"Model {m} failed:", e)
             continue
-    return "مرحبا بيك! تقدر تبعثلنا الاسم ورقم الهاتف والولاية والمقاس باش نثبتولك الطلبية."
+    return "مرحبا بيك! تقدر تبعثلنا الاسم ورقم الهاتف والولاية والمقاس باش نثبتولك الطلبية.", []
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
@@ -214,18 +271,41 @@ def handle_messages():
     if data.get("object") in ["page", "instagram"]:
         for entry in data.get("entry", []):
             for messaging_event in entry.get("messaging", []):
-                if messaging_event.get("message") and not messaging_event["message"].get("is_echo"):
+                msg = messaging_event.get("message")
+                if msg and not msg.get("is_echo"):
                     sender_id = messaging_event["sender"]["id"]
-                    user_text = messaging_event["message"].get("text")
-                    if user_text:
-                        last_time = _last_seen.get(sender_id, 0)
-                        _last_seen[sender_id] = now
+                    user_text = msg.get("text", "").strip()
+                    attachments = msg.get("attachments", [])
 
-                        if (now - last_time) > SESSION_TIMEOUT:
-                            send_initial_catalog_with_all_images(sender_id)
-                        else:
-                            reply = generate_text_only_reply(sender_id, user_text)
-                            send_meta_payload(sender_id, {"text": reply})
+                    image_urls = [
+                        att["payload"]["url"]
+                        for att in attachments
+                        if att.get("type") == "image" and att.get("payload", {}).get("url")
+                    ]
+
+                    if not user_text and not image_urls:
+                        continue
+
+                    last_time = _last_seen.get(sender_id, 0)
+                    _last_seen[sender_id] = now
+
+                    if (now - last_time) > SESSION_TIMEOUT:
+                        send_initial_catalog_with_all_images(sender_id)
+
+                    combined_user_input = user_text
+                    if image_urls:
+                        rows = get_catalog_rows()
+                        img_part = download_image_part(image_urls[0])
+                        if img_part:
+                            matched_desc = identify_model_from_user_image(img_part, rows)
+                            combined_user_input = f"[الزبونة أرسلت صورة تطابق: {matched_desc}] {user_text}".strip()
+
+                    if combined_user_input and (image_urls or len(user_text) > 5 or (now - last_time) <= SESSION_TIMEOUT):
+                        reply, extra_images = generate_reply(sender_id, combined_user_input)
+                        send_meta_payload(sender_id, {"text": reply})
+                        if extra_images:
+                            send_images_list(sender_id, extra_images)
+
     return "EVENT_RECEIVED", 200
 
 if __name__ == "__main__":
