@@ -42,46 +42,29 @@ def send_meta_payload(recipient_id, message_obj):
 
 def send_first_reply_only(recipient_id):
     rows = get_catalog_rows()
-    models = {}
     all_images = []
 
     for row in rows:
-        name = (row.get("اسم الموديل") or "").strip()
-        price = (row.get("السعر") or "").strip()
-        sizes = (row.get("المقاسات") or "").strip()
-        color = (row.get("الألوان") or "").strip()
         category = (row.get("التصنيف") or "").strip()
         status = (row.get("الحالة") or "").strip()
         img_url = (row.get("رابط الصورة") or "").strip()
 
         if status == "متوفر" and "اساسي" in category.replace("أ", "ا"):
-            if name not in models:
-                models[name] = {"price": price, "sizes": sizes, "colors": []}
-            if color:
-                models[name]["colors"].append(color)
             if img_url.startswith("http"):
                 all_images.append(img_url)
 
-    header_text = (
-        "Black friday promo 🔥199 قطيفة ثقيلة ماشي لي تشرب\n"
-        "لمقاسات مل m حتا 5 xl كل مودال واش فيه ماتحرجوناش برك كمية محدودة ❌ لطاي كل مودال واش فيه الله غالب\n\n"
-        "مرحبا بيك في Création md ✨ هادو موديلاتنا المتوفرة حالياً:\n"
-    )
-
-    lines = [header_text]
-    for m_name, info in models.items():
-        colors_str = "، ".join(info["colors"])
-        lines.append(f"👗 *{m_name}* — {info['price']} دج\n📏 المقاسات: {info['sizes']} | 🎨 الألوان: {colors_str}\n")
-
-    lines.append("👇 شوفي الصور وقوليلي واش من موديل وطاي راكي حابة؟")
-    full_message = "\n".join(lines)
-
-    send_meta_payload(recipient_id, {"text": full_message})
-
+    # 1. إرسال صور كامل الموديلات المتوفرة أولاً
     for img in all_images:
         send_meta_payload(recipient_id, {
             "attachment": {"type": "image", "payload": {"url": img, "is_reusable": True}}
         })
+
+    # 2. إرسال رسالتك المخصصة بعد الصور
+    closing_message = (
+        "مرحبا بك ماعليك غير تخيري لمودال تاعك مواش بعثنالك لفوق او نتهلاو فيك "
+        "الدفع عند الاستلام تفتحي طلبيتك او tverifyiha هدفنا اسعادكم ♥️ ورضاكم"
+    )
+    send_meta_payload(recipient_id, {"text": closing_message})
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
@@ -110,7 +93,6 @@ def handle_messages():
                     last_time = _last_seen.get(sender_id, 0)
                     _last_seen[sender_id] = now
 
-                    # يرد على الرسالة الأولى فقط، ثم يصمت تماماً
                     if (now - last_time) > SESSION_TIMEOUT:
                         threading.Thread(target=send_first_reply_only, args=(sender_id,)).start()
 
