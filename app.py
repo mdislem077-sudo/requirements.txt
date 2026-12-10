@@ -18,6 +18,7 @@ _last_seen = {}
 _processed_mids = []
 
 SESSION_TIMEOUT = 86400  # 24 ساعة
+WELCOME_TEXT = "مرحبا بك تفضلي يسعدنا التعامل معكي"
 
 def get_catalog_rows():
     global _cached_rows, _last_fetch_time
@@ -34,11 +35,12 @@ def get_catalog_rows():
             print("Sheet Fetch Error:", e)
     return _cached_rows
 
-def send_meta_payload(recipient_id, message_obj):
+def send_meta_payload(recipient_id, message_obj, delay=0.6):
     url = f"https://graph.facebook.com/v21.0/me/messages?access_token={PAGE_ACCESS_TOKEN}"
     payload = {"recipient": {"id": recipient_id}, "message": message_obj}
-    requests.post(url, json=payload)
-    time.sleep(0.35)
+    requests.post(url, json=payload, timeout=15)
+    if delay > 0:
+        time.sleep(delay)
 
 def send_first_reply_only(recipient_id):
     rows = get_catalog_rows()
@@ -59,12 +61,8 @@ def send_first_reply_only(recipient_id):
             "attachment": {"type": "image", "payload": {"url": img, "is_reusable": True}}
         })
 
-    # 2. إرسال رسالتك المخصصة بعد الصور
-    closing_message = (
-        "مرحبا بك ماعليك غير تخيري لمودال تاعك مواش بعثنالك لفوق او نتهلاو فيك "
-        "الدفع عند الاستلام تفتحي طلبيتك او tverifyiha هدفنا اسعادكم ♥️ ورضاكم"
-    )
-    send_meta_payload(recipient_id, {"text": closing_message})
+    # 2. إرسال العبارة الصغيرة فقط بعد الصور
+    send_meta_payload(recipient_id, {"text": WELCOME_TEXT}, delay=0)
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
