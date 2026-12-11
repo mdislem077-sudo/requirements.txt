@@ -11,14 +11,64 @@ app = Flask(__name__)
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "creation_md_2026")
 PAGE_ACCESS_TOKEN = os.environ.get("PAGE_ACCESS_TOKEN")
 SHEET_CSV_URL = os.environ.get("SHEET_CSV_URL")
+STATE_WEBAPP_URL = os.environ.get("STATE_WEBAPP_URL")
+
+SESSION_TIMEOUT = 86400  # 24 ساعة
 
 _cached_rows = []
 _last_fetch_time = 0
-_last_seen = {}
+_local_last_greeted = {}
 _processed_mids = []
+_lock = threading.Lock()
 
-SESSION_TIMEOUT = 86400  # 24 ساعة
-WELCOME_TEXT = "مرحبا بك تفضلي يسعدنا التعامل معكي"
+
+def get_last_greeted(sender_id):
+    with _lock:
+        local_ts = _local_last_greeted.get(sender_id, 0)
+
+    remote_ts = 0
+    if STATE_WEBAPP_URL:
+        try:
+            res = requests.get(
+                STATE_WEBAPP_URL,
+                params={"sender_id": sender_id},
+                timeout=6,
+            )
+            if res.status_code == 200:
+                payload = res.json()
+                remote_ts = float(payload.get("last_greeted") or 0)
+        except Exception as e:
+            print("State Read Error:", e)
+
+    best_ts = max(local_ts, remote_ts)
+    with _lock:
+        _local_last_greeted[sender_id] = best_ts
+    return best_ts
+
+
+def set_last_greeted(sender_id, ts):
+    with _lock:
+        _local_last_greeted[sender_id] = ts
+
+    if STATE_WEBAPP_URL:
+        try:
+            requests.post(
+                STATE_WEBAPP_URL,
+                json={"sender_id": sender_id, "last_greeted": ts},
+                timeout=6,
+            )
+        except Exception as e:
+            print("State Write Error:", e)
+
+
+def should_send_welcome(sender_id):
+    now = time.time()
+    last_greeted = get_last_greeted(sender_id)
+    if (now - last_greeted) >= SESSION_TIMEOUT:
+        set_last_greeted(sender_id, now)
+        return True
+    return False
+
 
 def get_catalog_rows():
     global _cached_rows, _last_fetch_time
@@ -35,12 +85,16 @@ def get_catalog_rows():
             print("Sheet Fetch Error:", e)
     return _cached_rows
 
-def send_meta_payload(recipient_id, message_obj, delay=0.6):
+
+def send_meta_payload(recipient_id, message_obj):
     url = f"https://graph.facebook.com/v21.0/me/messages?access_token={PAGE_ACCESS_TOKEN}"
     payload = {"recipient": {"id": recipient_id}, "message": message_obj}
-    requests.post(url, json=payload, timeout=15)
-    if delay > 0:
-        time.sleep(delay)
+    try:
+        requests.post(url, json=payload, timeout=10)
+    except Exception as e:
+        print("Send Error:", e)
+    time.sleep(0.35)
+
 
 def send_first_reply_only(recipient_id):
     rows = get_catalog_rows()
@@ -55,46 +109,55 @@ def send_first_reply_only(recipient_id):
             if img_url.startswith("http"):
                 all_images.append(img_url)
 
-    # 1. إرسال صور كامل الموديلات المتوفرة أولاً
     for img in all_images:
-        send_meta_payload(recipient_id, {
-            "attachment": {"type": "image", "payload": {"url": img, "is_reusable": True}}
-        })
+        send_meta_payload(
+            recipient_id,
+            {"attachment": {"type": "image", "payload": {"url": img, "is_reusable": True}}},
+        )
 
-    # 2. إرسال العبارة الصغيرة فقط بعد الصور
-    send_meta_payload(recipient_id, {"text": WELCOME_TEXT}, delay=0)
+    closing_message = (
+        "مرحبا بك ماعليك غير تخيري لمودال تاعك مواش بعثنالك لفوق او نتهلاو فيك "
+        "الدفع عند الاستلام تفتحي طلبيتك او tverifyiha هدفنا اسعادكم ♥️ ورضاكم"
+    )
+    send_meta_payload(recipient_id, {"text": closing_message})
+
 
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
-    if request.args.get("hub.mode") == "subscribe" and request.args.get("hub.verify_token") == VERIFY_TOKEN:
+    if (
+        request.args.get("hub.mode") == "subscribe"
+        and request.args.get("hub.verify_token") == VERIFY_TOKEN
+    ):
         return request.args.get("hub.challenge"), 200
     return "Verification failed", 403
 
+
 @app.route("/webhook", methods=["POST"])
 def handle_messages():
-    data = request.get_json()
-    now = time.time()
+    data = request.get_json(silent=True) or {}
+
     if data.get("object") in ["page", "instagram"]:
         for entry in data.get("entry", []):
             for messaging_event in entry.get("messaging", []):
                 msg = messaging_event.get("message")
                 if msg and not msg.get("is_echo"):
                     mid = msg.get("mid")
-                    if mid:
-                        if mid in _processed_mids:
-                            continue
-                        _processed_mids.append(mid)
-                        if len(_processed_mids) > 500:
-                            _processed_mids.pop(0)
+                    with _lock:
+                        if mid:
+                            if mid in _processed_mids:
+                                continue
+                            _processed_mids.append(mid)
+                            if len(_processed_mids) > 500:
+                                _processed_mids.pop(0)
 
-                    sender_id = messaging_event["sender"]["id"]
-                    last_time = _last_seen.get(sender_id, 0)
-                    _last_seen[sender_id] = now
-
-                    if (now - last_time) > SESSION_TIMEOUT:
-                        threading.Thread(target=send_first_reply_only, args=(sender_id,)).start()
+                    sender_id = str(messaging_event["sender"]["id"])
+                    if should_send_welcome(sender_id):
+                        threading.Thread(
+                            target=send_first_reply_only, args=(sender_id,), daemon=True
+                        ).start()
 
     return "EVENT_RECEIVED", 200
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
