@@ -1,6 +1,7 @@
 import os
 import csv
 import io
+import json
 import time
 import threading
 import requests
@@ -13,7 +14,8 @@ PAGE_ACCESS_TOKEN = os.environ.get("PAGE_ACCESS_TOKEN")
 SHEET_CSV_URL = os.environ.get("SHEET_CSV_URL")
 STATE_WEBAPP_URL = os.environ.get("STATE_WEBAPP_URL")
 
-SESSION_TIMEOUT = 86400  # 24 ساعة
+SESSION_TIMEOUT = 86400  # 24 ساعة بالثواني (24 * 60 * 60)
+STATE_FILE = os.environ.get("STATE_FILE", "greeted_users.json")
 
 _cached_rows = []
 _last_fetch_time = 0
@@ -22,11 +24,34 @@ _processed_mids = []
 _lock = threading.Lock()
 
 
-def get_last_greeted(sender_id):
-    with _lock:
-        local_ts = _local_last_greeted.get(sender_id, 0)
+def load_local_state():
+    global _local_last_greeted
+    try:
+        if os.path.exists(STATE_FILE):
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    _local_last_greeted = {
+                        str(k): float(v) for k, v in data.items()
+                    }
+    except Exception as e:
+        print("Local State Load Error:", e)
 
-    remote_ts = 0
+
+def save_local_state():
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(_local_last_greeted, f)
+    except Exception as e:
+        print("Local State Save Error:", e)
+
+
+def get_last_greeted(sender_id):
+    sender_id = str(sender_id).strip()
+    with _lock:
+        local_ts = float(_local_last_greeted.get(sender_id, 0) or 0)
+
+    remote_ts = 0.0
     if STATE_WEBAPP_URL:
         try:
             res = requests.get(
@@ -41,20 +66,24 @@ def get_last_greeted(sender_id):
             print("State Read Error:", e)
 
     best_ts = max(local_ts, remote_ts)
-    with _lock:
-        _local_last_greeted[sender_id] = best_ts
+    if best_ts > local_ts:
+        with _lock:
+            _local_last_greeted[sender_id] = best_ts
+            save_local_state()
     return best_ts
 
 
-def set_last_greeted(sender_id, ts):
+def record_greeted_now(sender_id, ts):
+    sender_id = str(sender_id).strip()
     with _lock:
-        _local_last_greeted[sender_id] = ts
+        _local_last_greeted[sender_id] = float(ts)
+        save_local_state()
 
     if STATE_WEBAPP_URL:
         try:
             requests.post(
                 STATE_WEBAPP_URL,
-                json={"sender_id": sender_id, "last_greeted": ts},
+                json={"sender_id": sender_id, "last_greeted": float(ts)},
                 timeout=6,
             )
         except Exception as e:
@@ -64,10 +93,17 @@ def set_last_greeted(sender_id, ts):
 def should_send_welcome(sender_id):
     now = time.time()
     last_greeted = get_last_greeted(sender_id)
-    if (now - last_greeted) >= SESSION_TIMEOUT:
-        set_last_greeted(sender_id, now)
-        return True
-    return False
+    elapsed = now - last_greeted
+
+    # إذا لم تمر 24 ساعة كاملة من آخر إرسال، لا ترسل ولا تغير الوقت
+    if last_greeted > 0 and elapsed < SESSION_TIMEOUT:
+        remaining_hours = round((SESSION_TIMEOUT - elapsed) / 3600, 1)
+        print(f"Skipping {sender_id}: still within 24h ({remaining_hours}h left)")
+        return False
+
+    # نحجز الوقت مباشرة قبل بدء الإرسال باش ما يدخلش طلب ثاني في نفس الثانية
+    record_greeted_now(sender_id, now)
+    return True
 
 
 def get_catalog_rows():
@@ -120,6 +156,9 @@ def send_first_reply_only(recipient_id):
         "كل مودال واش فيه ماتحرجوناش برك كمية محدودة ❌ لطاي كل مودال واش فيه الله غالب"
     )
     send_meta_payload(recipient_id, {"text": closing_message})
+
+
+load_local_state()
 
 
 @app.route("/webhook", methods=["GET"])
