@@ -116,8 +116,8 @@ def send_first_reply_only(recipient_id):
         )
 
     closing_message = (
-        "مرحبا بك ماعليك غير تخيري لمودال تاعك مواش بعثنالك لفوق او نتهلاو فيك "
-        "الدفع عند الاستلام تفتحي طلبيتك او tverifyiha هدفنا اسعادكم ♥️ ورضاكم"
+        "Black friday promo 🔥 قطيفة ثقيلة ماشي لي تشرب لمقاسات مل m حتا 5 xl "
+        "كل مودال واش فيه ماتحرجوناش برك كمية محدودة ❌ لطاي كل مودال واش فيه الله غالب"
     )
     send_meta_payload(recipient_id, {"text": closing_message})
 
