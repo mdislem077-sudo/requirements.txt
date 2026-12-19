@@ -17,19 +17,13 @@ STATE_WEBAPP_URL = os.environ.get("STATE_WEBAPP_URL")
 SESSION_TIMEOUT = 86400  # 24 ساعة بالثواني
 STATE_FILE = os.environ.get("STATE_FILE", "greeted_users.json")
 CLOSING_MESSAGE = "مرحبا بك يشرفنا التعامل معكم"
+VALID_STATUSES = {"متوفر", "نقد"}
 
 _cached_rows = []
 _last_fetch_time = 0
 _local_last_greeted = {}
 _processed_mids = []
 _lock = threading.Lock()
-
-
-def normalize_text(text):
-    text = (text or "").strip().lower()
-    for src, dst in [("أ", "ا"), ("إ", "ا"), ("آ", "ا"), ("ة", "ه"), ("ى", "ي")]:
-        text = text.replace(src, dst)
-    return text
 
 
 def load_local_state():
@@ -139,7 +133,6 @@ def send_meta_payload(recipient_id, message_obj, delay=0.6):
 
 
 def extract_ad_id(messaging_event):
-    # قراءة ad_id من referral على مستوى الحدث أو داخل الرسالة
     ref = messaging_event.get("referral")
     if not ref and messaging_event.get("postback"):
         ref = messaging_event["postback"].get("referral")
@@ -153,50 +146,31 @@ def extract_ad_id(messaging_event):
     return None
 
 
-def get_images_for_reply(ad_id=None, user_text=""):
+def get_images_for_ad(ad_id):
+    if not ad_id:
+        return []
+
     rows = get_catalog_rows()
-    available_rows = [
-        r for r in rows
-        if (r.get("الحالة") or "").strip() == "متوفر"
-        and (r.get("رابط الصورة") or "").strip().startswith("http")
-    ]
+    matched = []
+    for row in rows:
+        status = (row.get("الحالة") or "").strip()
+        img_url = (row.get("رابط الصورة") or "").strip()
+        if status not in VALID_STATUSES or not img_url.startswith("http"):
+            continue
 
-    # 1) المطابقة عبر ad_id (الأدق)
-    if ad_id:
-        matched = []
-        for row in available_rows:
-            ad_ids_raw = str(row.get("ad_ids") or "")
-            ad_ids_list = [x.strip() for x in ad_ids_raw.split(",") if x.strip()]
-            if ad_id in ad_ids_list:
-                matched.append((row.get("رابط الصورة") or "").strip())
-        if matched:
-            return matched
-
-    # 2) المطابقة عبر الكلمات المفتاحية keywords
-    norm_text = normalize_text(user_text)
-    if norm_text:
-        matched = []
-        for row in available_rows:
-            kw_raw = str(row.get("keywords") or "")
-            kw_list = [normalize_text(x) for x in kw_raw.split(",") if x.strip()]
-            if any(kw and kw in norm_text for kw in kw_list):
-                matched.append((row.get("رابط الصورة") or "").strip())
-        if matched:
-            return matched
-
-    # 3) Fallback: إرسال صور "اساسي" كما كان سابقاً
-    fallback = [
-        (row.get("رابط الصورة") or "").strip()
-        for row in available_rows
-        if "اساسي" in normalize_text(row.get("التصنيف") or "")
-    ]
-    return fallback
+        ad_ids_raw = str(row.get("ad_ids") or "")
+        ad_ids_list = [x.strip() for x in ad_ids_raw.split(",") if x.strip()]
+        if ad_id in ad_ids_list:
+            matched.append(img_url)
+    return matched
 
 
-def send_first_reply_only(recipient_id, ad_id=None, user_text=""):
-    all_images = get_images_for_reply(ad_id=ad_id, user_text=user_text)
+def send_first_reply_only(recipient_id, ad_id):
+    images = get_images_for_ad(ad_id)
+    if not images:
+        return
 
-    for img in all_images:
+    for img in images:
         send_meta_payload(
             recipient_id,
             {"attachment": {"type": "image", "payload": {"url": img, "is_reusable": True}}},
@@ -237,14 +211,15 @@ def handle_messages():
                             if len(_processed_mids) > 500:
                                 _processed_mids.pop(0)
 
-                    sender_id = str(messaging_event["sender"]["id"])
                     ad_id = extract_ad_id(messaging_event)
-                    user_text = msg.get("text") or ""
+                    if not ad_id:
+                        continue
 
+                    sender_id = str(messaging_event["sender"]["id"])
                     if should_send_welcome(sender_id):
                         threading.Thread(
                             target=send_first_reply_only,
-                            args=(sender_id, ad_id, user_text),
+                            args=(sender_id, ad_id),
                             daemon=True,
                         ).start()
 
