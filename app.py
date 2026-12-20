@@ -180,6 +180,21 @@ def get_model_info_for_ad(ad_id):
     return matched_images, model_name, price, sizes
 
 
+def get_other_models_summary(current_model_name):
+    rows = get_catalog_rows()
+    seen = {}
+    for row in rows:
+        status = (row.get("الحالة") or "").strip()
+        name = (row.get("اسم الموديل") or "").strip()
+        price = (row.get("السعر") or "").strip()
+        if status not in VALID_STATUSES or not name or name == current_model_name:
+            continue
+        if name not in seen:
+            seen[name] = price
+    parts = [f"{n} ({p} دج)" if p else n for n, p in seen.items()]
+    return "، ".join(parts)
+
+
 def build_closing_message(model_name, price, sizes):
     lines = [f"{CLOSING_MESSAGE} 🌸"]
     if model_name:
@@ -190,6 +205,11 @@ def build_closing_message(model_name, price, sizes):
         lines.append(f"📏 المقاسات المتوفرة: {sizes}")
     lines.append("🚚 التوصيل متوفر لجميع الولايات (58 ولاية) والدفع عند الاستلام ✅")
     lines.append("للطلب أرسلي لنا: الاسم الكامل، الولاية والبلدية، رقم الهاتف، والمقاس واللون المطلوب.")
+    other_models = get_other_models_summary(model_name)
+    if other_models:
+        lines.append(
+            f"📌 تتوفر لدينا أيضًا موديلات أخرى: {other_models} — إذا أردتِ صور أي موديل منها أخبرينا باسمه 🌸"
+        )
     return "\n".join(lines)
 
 
