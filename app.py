@@ -7,12 +7,19 @@ import threading
 import requests
 from flask import Flask, request
 
+try:
+    from google import genai
+except Exception:
+    genai = None
+
 app = Flask(__name__)
 
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "creation_md_2026")
 PAGE_ACCESS_TOKEN = os.environ.get("PAGE_ACCESS_TOKEN")
 SHEET_CSV_URL = os.environ.get("SHEET_CSV_URL")
 STATE_WEBAPP_URL = os.environ.get("STATE_WEBAPP_URL")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
 SESSION_TIMEOUT = 86400  # 24 ساعة بالثواني
 STATE_FILE = os.environ.get("STATE_FILE", "greeted_users.json")
@@ -23,7 +30,10 @@ _cached_rows = []
 _last_fetch_time = 0
 _local_last_greeted = {}
 _processed_mids = []
+_chat_histories = {}  # sender_id -> list of recent turns
+_user_last_ad = {}    # sender_id -> last ad_id
 _lock = threading.Lock()
+_gemini_client = genai.Client(api_key=GEMINI_API_KEY) if (genai and GEMINI_API_KEY) else None
 
 
 def load_local_state():
@@ -99,7 +109,7 @@ def should_send_welcome(sender_id):
 
     if last_greeted > 0 and elapsed < SESSION_TIMEOUT:
         remaining_hours = round((SESSION_TIMEOUT - elapsed) / 3600, 1)
-        print(f"Skipping {sender_id}: still within 24h ({remaining_hours}h left)")
+        print(f"Skipping welcome {sender_id}: still within 24h ({remaining_hours}h left)")
         return False
 
     record_greeted_now(sender_id, now)
@@ -195,6 +205,37 @@ def get_other_models_summary(current_model_name):
     return "، ".join(parts)
 
 
+def build_full_catalog_text():
+    rows = get_catalog_rows()
+    models = {}
+    for row in rows:
+        status = (row.get("الحالة") or "").strip()
+        if status not in VALID_STATUSES:
+            continue
+        name = (row.get("اسم الموديل") or "").strip()
+        if not name:
+            continue
+        entry = models.setdefault(
+            name,
+            {
+                "price": (row.get("السعر") or "").strip(),
+                "sizes": (row.get("المقاسات") or "").strip(),
+                "colors": [],
+            },
+        )
+        color = (row.get("الألوان") or "").strip()
+        if color and color not in entry["colors"]:
+            entry["colors"].append(color)
+
+    lines = []
+    for name, info in models.items():
+        colors_str = "، ".join(info["colors"])
+        lines.append(
+            f"- {name} | السعر: {info['price']} دج | المقاسات: {info['sizes']} | الألوان: {colors_str}"
+        )
+    return "\n".join(lines)
+
+
 def build_closing_message(model_name, price, sizes):
     lines = [f"{CLOSING_MESSAGE} 🌸"]
     if model_name:
@@ -203,14 +244,72 @@ def build_closing_message(model_name, price, sizes):
         lines.append(f"💰 السعر: {price} دج")
     if sizes:
         lines.append(f"📏 المقاسات المتوفرة: {sizes}")
-    lines.append("🚚 التوصيل متوفر لجميع الولايات (58 ولاية) والدفع عند الاستلام ✅")
-    lines.append("للطلب أرسلي لنا: الاسم الكامل، الولاية والبلدية، رقم الهاتف، والمقاس واللون المطلوب.")
+    lines.append("🚚 التوصيل لـ 58 ولاية والدفع عند الاستلام ✅")
+    lines.append("📦 حق فتح الطرد والمعاينة قبل الدفع + ضمان تبديل المقاس 🔄")
+    lines.append("أي لون ومقاس حابة أختي؟ (وللطلب مباشرة أرسلي الاسم، الولاية، ورقم الهاتف)")
     other_models = get_other_models_summary(model_name)
     if other_models:
         lines.append(
             f"📌 تتوفر لدينا أيضًا موديلات أخرى: {other_models} — إذا أردتِ صور أي موديل منها أخبرينا باسمه 🌸"
         )
     return "\n".join(lines)
+
+
+def append_chat_turn(sender_id, role, text):
+    with _lock:
+        hist = _chat_histories.setdefault(sender_id, [])
+        hist.append(f"{role}: {text}")
+        if len(hist) > 8:
+            _chat_histories[sender_id] = hist[-8:]
+
+
+def get_chat_history_text(sender_id):
+    with _lock:
+        return "\n".join(_chat_histories.get(sender_id, []))
+
+
+def generate_darija_reply(sender_id, user_text):
+    if not _gemini_client:
+        return None
+
+    with _lock:
+        last_ad_id = _user_last_ad.get(sender_id)
+
+    current_model = ""
+    if last_ad_id:
+        _, current_model, _, _ = get_model_info_for_ad(last_ad_id)
+
+    catalog = build_full_catalog_text()
+    history = get_chat_history_text(sender_id)
+
+    prompt = (
+        "أنتِ مساعدة مبيعات ذكية ولطيفة لمتجر (création md) في الجزائر لبيع الجبب النسائية.\n"
+        "تحدّثي مع الزبونة بالدارجة الجزائرية الطبيعية، بأسلوب دافئ ومحترم ومختصر (2 إلى 4 أسطر كحد أقصى).\n\n"
+        "المنتجات المتوفرة والأسعار الدقيقة (لا تخترعي أي منتج أو سعر غير موجود هنا):\n"
+        f"{catalog}\n\n"
+        f"الموديل الذي استفسرت عنه الزبونة مبدئيًا: {current_model or 'غير محدد'}\n\n"
+        "معلومات التوصيل والضمان:\n"
+        "- التوصيل متوفر لجميع الولايات (58 ولاية) خلال 24-48 ساعة (عبر شركات مثل Noest).\n"
+        "- سعر التوصيل للمكتب عادة 300-400 دج وللمنزل 600-750 دج حسب الولاية (ويزيد قليلًا لولايات الجنوب البعيدة).\n"
+        "- الدفع عند الاستلام ✅ مع حق فتح الطرد والمعاينة قدام الليفرور قبل ما تخلصي 📦.\n"
+        "- يوجد ضمان تبديل المقاس إذا لم يناسب 🔄.\n\n"
+        "قواعد الرد:\n"
+        "1. أجيبي مباشرة على سؤال الزبونة (السعر، المقاس، التوصيل، الألوان، القماش قطيفة ثقيلة وناعمة نفس الصورة بالضبط).\n"
+        "2. إذا لم ترسل بيانات الطلبية بعد، اختمي بسؤال لطيف لإغلاق البيع (مثل: أي لون ومقاس حابة نجهزوه لك؟ أرسلي الاسم والولاية ورقم الهاتف لتأكيد الطلبية 🌸).\n"
+        "3. إذا أرسلت الزبونة اسمها ورقم هاتفها وولايتها، أكدي لها أن الطلبية سُجّلت وسيتصل بها الفريق قريبًا لتأكيد الشحن ✅.\n\n"
+        f"سجل المحادثة السابق:\n{history}\n\n"
+        f"رسالة الزبونة الحالية: {user_text}"
+    )
+    try:
+        resp = _gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+        )
+        reply = (resp.text or "").strip()
+        return reply or None
+    except Exception as e:
+        print("Gemini Reply Error:", e)
+        return None
 
 
 def send_first_reply_only(recipient_id, ad_id):
@@ -228,6 +327,15 @@ def send_first_reply_only(recipient_id, ad_id):
 
     closing_text = build_closing_message(model_name, price, sizes)
     send_meta_payload(recipient_id, {"text": closing_text}, delay=0.2)
+    append_chat_turn(recipient_id, "البوت", closing_text)
+
+
+def handle_followup_message(recipient_id, user_text):
+    append_chat_turn(recipient_id, "الزبونة", user_text)
+    reply = generate_darija_reply(recipient_id, user_text)
+    if reply:
+        send_meta_payload(recipient_id, {"text": reply}, delay=0.2)
+        append_chat_turn(recipient_id, "البوت", reply)
 
 
 load_local_state()
@@ -263,14 +371,28 @@ def handle_messages():
 
                     ad_id = extract_ad_id(messaging_event)
                     sender_id = str(messaging_event["sender"]["id"])
-                    print(f"Incoming message from {sender_id} | ad_id={ad_id}")
-                    if not ad_id:
-                        continue
+                    user_text = (msg.get("text") or "").strip()
+                    print(f"Incoming message from {sender_id} | ad_id={ad_id} | text={user_text[:60]}")
 
-                    if should_send_welcome(sender_id):
+                    if ad_id:
+                        with _lock:
+                            _user_last_ad[sender_id] = ad_id
+                        if should_send_welcome(sender_id):
+                            threading.Thread(
+                                target=send_first_reply_only,
+                                args=(sender_id, ad_id),
+                                daemon=True,
+                            ).start()
+                        elif user_text and _gemini_client:
+                            threading.Thread(
+                                target=handle_followup_message,
+                                args=(sender_id, user_text),
+                                daemon=True,
+                            ).start()
+                    elif user_text and _gemini_client:
                         threading.Thread(
-                            target=send_first_reply_only,
-                            args=(sender_id, ad_id),
+                            target=handle_followup_message,
+                            args=(sender_id, user_text),
                             daemon=True,
                         ).start()
 
