@@ -150,12 +150,16 @@ def extract_ad_id(messaging_event):
     return None
 
 
-def get_images_for_ad(ad_id):
+def get_model_info_for_ad(ad_id):
     if not ad_id:
-        return []
+        return [], "", "", ""
 
     rows = get_catalog_rows()
-    matched = []
+    matched_images = []
+    model_name = ""
+    price = ""
+    sizes = ""
+
     for row in rows:
         status = (row.get("الحالة") or "").strip()
         img_url = (row.get("رابط الصورة") or "").strip()
@@ -165,13 +169,33 @@ def get_images_for_ad(ad_id):
         ad_ids_raw = str(row.get("ad_ids") or "")
         ad_ids_list = [x.strip() for x in ad_ids_raw.split(",") if x.strip()]
         if ad_id in ad_ids_list:
-            matched.append(img_url)
-    return matched
+            matched_images.append(img_url)
+            if not model_name:
+                model_name = (row.get("اسم الموديل") or "").strip()
+            if not price:
+                price = (row.get("السعر") or "").strip()
+            if not sizes:
+                sizes = (row.get("المقاسات") or "").strip()
+
+    return matched_images, model_name, price, sizes
+
+
+def build_closing_message(model_name, price, sizes):
+    lines = [f"{CLOSING_MESSAGE} 🌸"]
+    if model_name:
+        lines.append(f"✨ الموديل: {model_name}")
+    if price:
+        lines.append(f"💰 السعر: {price} دج")
+    if sizes:
+        lines.append(f"📏 المقاسات المتوفرة: {sizes}")
+    lines.append("🚚 التوصيل متوفر لجميع الولايات (58 ولاية) والدفع عند الاستلام ✅")
+    lines.append("للطلب أرسلي لنا: الاسم الكامل، الولاية والبلدية، رقم الهاتف، والمقاس واللون المطلوب.")
+    return "\n".join(lines)
 
 
 def send_first_reply_only(recipient_id, ad_id):
-    images = get_images_for_ad(ad_id)
-    print(f"Matched {len(images)} images for ad_id={ad_id}")
+    images, model_name, price, sizes = get_model_info_for_ad(ad_id)
+    print(f"Matched {len(images)} images for ad_id={ad_id} | model={model_name} | price={price}")
     if not images:
         return
 
@@ -182,7 +206,8 @@ def send_first_reply_only(recipient_id, ad_id):
             delay=0.6,
         )
 
-    send_meta_payload(recipient_id, {"text": CLOSING_MESSAGE}, delay=0.2)
+    closing_text = build_closing_message(model_name, price, sizes)
+    send_meta_payload(recipient_id, {"text": closing_text}, delay=0.2)
 
 
 load_local_state()
