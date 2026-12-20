@@ -7,19 +7,12 @@ import threading
 import requests
 from flask import Flask, request
 
-try:
-    from google import genai
-except Exception:
-    genai = None
-
 app = Flask(__name__)
 
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "creation_md_2026")
 PAGE_ACCESS_TOKEN = os.environ.get("PAGE_ACCESS_TOKEN")
 SHEET_CSV_URL = os.environ.get("SHEET_CSV_URL")
 STATE_WEBAPP_URL = os.environ.get("STATE_WEBAPP_URL")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 
 SESSION_TIMEOUT = 86400  # 24 ساعة بالثواني
 STATE_FILE = os.environ.get("STATE_FILE", "greeted_users.json")
@@ -31,7 +24,6 @@ _last_fetch_time = 0
 _local_last_greeted = {}
 _processed_mids = []
 _lock = threading.Lock()
-_gemini_client = genai.Client(api_key=GEMINI_API_KEY) if (genai and GEMINI_API_KEY) else None
 
 
 def load_local_state():
@@ -177,71 +169,12 @@ def get_images_for_ad(ad_id):
     return matched
 
 
-def build_catalog_summary(ad_id=None):
-    rows = get_catalog_rows()
-    models = {}
-    for row in rows:
-        status = (row.get("الحالة") or "").strip()
-        if status not in VALID_STATUSES:
-            continue
-        if ad_id:
-            ad_ids_raw = str(row.get("ad_ids") or "")
-            ad_ids_list = [x.strip() for x in ad_ids_raw.split(",") if x.strip()]
-            if ad_id not in ad_ids_list:
-                continue
-        name = (row.get("اسم الموديل") or "").strip()
-        if not name:
-            continue
-        entry = models.setdefault(
-            name,
-            {
-                "price": (row.get("السعر") or "").strip(),
-                "sizes": (row.get("المقاسات") or "").strip(),
-                "colors": [],
-            },
-        )
-        color = (row.get("الألوان") or "").strip()
-        if color and color not in entry["colors"]:
-            entry["colors"].append(color)
-
-    lines = []
-    for name, info in models.items():
-        colors_str = "، ".join(info["colors"])
-        lines.append(
-            f"- {name} | السعر: {info['price']} دج | المقاسات: {info['sizes']} | الألوان: {colors_str}"
-        )
-    return "\n".join(lines)
-
-
-def generate_ai_reply(user_text, ad_id=None):
-    if not _gemini_client:
-        return CLOSING_MESSAGE
-
-    catalog = build_catalog_summary(ad_id=ad_id) or build_catalog_summary()
-    prompt = (
-        "أنت بائعة لطيفة ومحترفة لمتجر création md في الجزائر لبيع الجبب النسائية.\n"
-        "أجيبي الزبونة بالدارجة الجزائرية الواضحة وبأسلوب مختصر ومباشر (3 إلى 5 أسطر كحد أقصى).\n"
-        "اعتمدي فقط على هذه المنتجات المتوفرة:\n"
-        f"{catalog}\n\n"
-        "معلومات مهمة:\n"
-        "- التوصيل متوفر لجميع الولايات الـ 58 والدفع عند الاستلام.\n"
-        "- إذا أرادت الزبونة الطلب، اطلبي منها: الاسم الكامل، الولاية والبلدية، رقم الهاتف، اسم الموديل والمقاس واللون.\n"
-        f"رسالة الزبونة: {user_text or 'استفسار عن الموديل'}"
-    )
-    try:
-        resp = _gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-        )
-        text = (resp.text or "").strip()
-        return text or CLOSING_MESSAGE
-    except Exception as e:
-        print("Gemini Reply Error:", e)
-        return CLOSING_MESSAGE
-
-
-def send_first_reply_only(recipient_id, ad_id, user_text=""):
+def send_first_reply_only(recipient_id, ad_id):
     images = get_images_for_ad(ad_id)
+    print(f"Matched {len(images)} images for ad_id={ad_id}")
+    if not images:
+        return
+
     for img in images:
         send_meta_payload(
             recipient_id,
@@ -249,8 +182,7 @@ def send_first_reply_only(recipient_id, ad_id, user_text=""):
             delay=0.6,
         )
 
-    reply_text = generate_ai_reply(user_text, ad_id=ad_id)
-    send_meta_payload(recipient_id, {"text": reply_text}, delay=0.2)
+    send_meta_payload(recipient_id, {"text": CLOSING_MESSAGE}, delay=0.2)
 
 
 load_local_state()
@@ -286,20 +218,14 @@ def handle_messages():
 
                     ad_id = extract_ad_id(messaging_event)
                     sender_id = str(messaging_event["sender"]["id"])
-                    user_text = (msg.get("text") or "").strip()
-                    print(f"Incoming message from {sender_id} | ad_id={ad_id} | text={user_text[:60]}")
+                    print(f"Incoming message from {sender_id} | ad_id={ad_id}")
+                    if not ad_id:
+                        continue
 
-                    if ad_id:
-                        if should_send_welcome(sender_id):
-                            threading.Thread(
-                                target=send_first_reply_only,
-                                args=(sender_id, ad_id, user_text),
-                                daemon=True,
-                            ).start()
-                    elif _gemini_client and user_text:
+                    if should_send_welcome(sender_id):
                         threading.Thread(
-                            target=send_meta_payload,
-                            args=(sender_id, {"text": generate_ai_reply(user_text)}),
+                            target=send_first_reply_only,
+                            args=(sender_id, ad_id),
                             daemon=True,
                         ).start()
 
