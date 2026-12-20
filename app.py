@@ -19,7 +19,7 @@ PAGE_ACCESS_TOKEN = os.environ.get("PAGE_ACCESS_TOKEN")
 SHEET_CSV_URL = os.environ.get("SHEET_CSV_URL")
 STATE_WEBAPP_URL = os.environ.get("STATE_WEBAPP_URL")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 SESSION_TIMEOUT = 86400  # 24 ساعة بالثواني
 STATE_FILE = os.environ.get("STATE_FILE", "greeted_users.json")
